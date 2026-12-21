@@ -15,6 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
+from extras import Extras, Frame, folder_layout
 from fileops import BinButton, FileOps
 from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
 from backend import CODE, CONFIG, IMAGES, LIMIT, find_links, scan
@@ -223,6 +224,8 @@ class Box(QGraphicsObject):
         if change == QGraphicsItem.ItemPositionHasChanged:
             for line in self.lines:
                 line.place()
+            if getattr(self, "frame", None):
+                self.frame.fit()
         return super().itemChange(change, value)
 
     def contextMenuEvent(self, e):
@@ -537,7 +540,7 @@ class Pond(QGraphicsView):
         self.scale(k, k)
 
 
-class Window(FileOps, QMainWindow):
+class Window(Extras, FileOps, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(" ")  # a space: an empty title would show "python"
@@ -742,6 +745,7 @@ class Window(FileOps, QMainWindow):
         self.apply_theme()
         self.set_mode(False)
         self.setup_fileops()
+        self.setup_extras()
         self.finder.reindex()
 
     def back(self):
@@ -794,6 +798,7 @@ class Window(FileOps, QMainWindow):
             ("Move selected files", "Ctrl+Shift+M", lambda: self.move_to(self.selection())),
             ("Undo last change", "Ctrl+Z", self.undo),
             *self.file_commands(),
+            *self.extra_commands(),
             ("Back to previous folder", "Alt+Left", self.back),
             ("Forward", "Alt+Right", self.forward),
             ("Up one folder", "Alt+Up", lambda: self.go(self.folder.parent)),
@@ -1438,13 +1443,7 @@ class Window(FileOps, QMainWindow):
                 guesses[pair] = why
         missing = {p for p in self.remembered() if not p.exists()}
         labels = {(Path(a), Path(b)): text for a, b, text in self.data()["labels"]}
-        degree = lambda f: sum(f in pair for pair in self.links)
-        ordered = sorted(files, key=degree, reverse=True)
-        spots = {}
-        for i, f in enumerate(ordered):
-            ring = 0 if i == 0 else 1 + (i - 1) // 8
-            angle = (i - 1) * math.tau / min(8, max(len(files) - 1, 1)) + ring * 0.4
-            spots[f] = [ring * 330 * math.cos(angle), ring * 200 * math.sin(angle)]
+        spots = folder_layout(files)
         saved_pos = self.data()["pos"]
         used = [saved_pos[str(f)] for f in files if str(f) in saved_pos]
         free = lambda p: all(abs(p[0] - x) > 200 or abs(p[1] - y) > 90 for x, y in used)
@@ -1470,6 +1469,12 @@ class Window(FileOps, QMainWindow):
             box.setPos(*self.data()["pos"].get(str(f), (i * 220, -320)))
             box.setToolTip(f"Missing: {f}\nRight-click to locate it")
             self.scene.addItem(box)
+        folders = {}
+        for f in files:
+            folders.setdefault(f.parent, []).append(self.boxes[f])
+        for folder, boxes in folders.items():
+            self.scene.addItem(Frame(self.rel(folder) if folder != self.root else folder.name, boxes,
+                                     self.colors["text"]))
         for a, b in self.links | set(guesses):
             if a in self.boxes and b in self.boxes:
                 self.scene.addItem(Line(self.boxes[a], self.boxes[b], (a, b) in manual, self,

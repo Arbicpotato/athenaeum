@@ -8,7 +8,7 @@ IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp"}
 CONFIG = {".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg"}
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
 INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin", "system volume information"}
-LIMIT = 150  # shortcut: larger projects are truncated; add folder grouping when this gets in the way
+LIMIT = 1000  # shortcut: the map is built on the UI thread; collapse folders if this gets slow
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
