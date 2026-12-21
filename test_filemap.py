@@ -193,7 +193,7 @@ def test_window(tmp_path, monkeypatch):
     import filemap
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
-    monkeypatch.setattr(filemap, "DATA", home)
+    monkeypatch.setattr(filemap, "DATA", tmp_path)
     app = QApplication.instance() or QApplication([])
     errors = []
     monkeypatch.setattr("sys.excepthook", lambda *e: errors.append(e))
@@ -210,10 +210,10 @@ def test_window(tmp_path, monkeypatch):
 
     # folder sizes arrive and can be sorted
     win.tree.sortByColumn(1, Qt.DescendingOrder)
-    assert wait(app, lambda: str(project) in win.sizes.sizes)
+    assert wait(app, lambda: project.as_posix() in win.sizes.sizes)
     wait(app, lambda: False, 0.6)
     top = win.sizes.index(0, 0, win.tree.rootIndex())
-    assert top.data() == "proj" and top.siblingAtColumn(1).data() == "12 bytes"
+    assert top.data() == "proj" and top.siblingAtColumn(1).data() == f"{(project / 'main.py').stat().st_size} bytes"
 
     # a project, plus a file from outside it
     win.add_project(project)
@@ -274,7 +274,7 @@ def test_window(tmp_path, monkeypatch):
 
     win.close()
     assert not errors, errors
-    assert str(project) in backend.Store(home / ".filemap.db").projects
+    assert str(project) in backend.Store(tmp_path / ".filemap.db").projects
 
 
 def test_file_actions(tmp_path, monkeypatch):
@@ -287,7 +287,7 @@ def test_file_actions(tmp_path, monkeypatch):
     from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
     from PySide6.QtGui import QDropEvent
     from PySide6.QtWidgets import QApplication, QInputDialog
-    monkeypatch.setattr(filemap, "DATA", home)
+    monkeypatch.setattr(filemap, "DATA", tmp_path)
     app = QApplication.instance() or QApplication([])
     errors = []
     monkeypatch.setattr("sys.excepthook", lambda *e: errors.append(e))
