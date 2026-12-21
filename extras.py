@@ -154,7 +154,7 @@ class Extras(Workspaces):
             QShortcut(QKeySequence("Space"), view, self.preview, context=Qt.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence("Ctrl+Shift+F"), self, self.search_inside)
         QShortcut(QKeySequence("Ctrl+Shift+D"), self, self.find_duplicates)
-        QTimer(self, interval=4000, timeout=self.mark_git).start()
+        QTimer(self, interval=10000, timeout=self.mark_git).start()
 
     def extra_commands(self):
         return [("Search inside files", "Ctrl+Shift+F", self.search_inside),
@@ -261,11 +261,11 @@ class Extras(Workspaces):
                     badge = box.badge = QGraphicsSimpleTextItem(box)
                     badge.setFont(QFont("Consolas", 14, QFont.Bold))
                     badge.setPos(box.boundingRect().topRight().x() - 20, box.boundingRect().top() + 4)
-                letter = status.get(Path(box.path).resolve(), "")
+                letter = status.get(os.path.normcase(box.path), "")
                 badge.setText(letter)
                 badge.setBrush(QBrush(QColor("#3fb950" if letter in "A?" else "#d29922")))
 
-        in_background(self, lambda: {p.resolve(): s for p, s in git_status(root).items()}, done)
+        in_background(self, lambda: {os.path.normcase(p): s for p, s in git_status(root).items()}, done)
 
 
 CELL_W, CELL_H = 215, 115

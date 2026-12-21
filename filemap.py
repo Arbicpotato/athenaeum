@@ -461,7 +461,7 @@ class KoiTree(QTreeView):
     def __init__(self, **options):
         super().__init__(**options)
         self.shoal = Koi()
-        self.timer = QTimer(self, interval=33, timeout=self.swim, timerType=Qt.PreciseTimer)
+        self.timer = QTimer(self, interval=66, timeout=self.swim)
         if self.shoal.art:
             self.timer.start()
 
@@ -470,6 +470,7 @@ class KoiTree(QTreeView):
             return
         w, h = self.viewport().width(), self.viewport().height()
         before = self.shoal.region(w, h)
+        self.shoal.step(w, h)
         self.shoal.step(w, h)
         self.viewport().update(before + self.shoal.region(w, h))
 
@@ -511,7 +512,7 @@ class Pond(QGraphicsView):
     def __init__(self, scene):
         super().__init__(scene)
         self.shoal = Koi()
-        self.timer = QTimer(self, interval=33, timeout=self.swim, timerType=Qt.PreciseTimer)
+        self.timer = QTimer(self, interval=66, timeout=self.swim)
         if self.shoal.art:
             self.timer.start()
 
@@ -519,10 +520,13 @@ class Pond(QGraphicsView):
         if not self.isVisible() or self.window().isMinimized():
             return
         w, h = self.viewport().width(), self.viewport().height()
+        if len(self.window().boxes) > 200:  # big maps stay still, to keep dragging smooth
+            return
         area = self.shoal.region(w, h)
         self.shoal.step(w, h)
+        self.shoal.step(w, h)
         area += self.shoal.region(w, h)
-        if self.shoal.tick % 3 == 0:  # dashed lines march at 10 fps, the fish at 30
+        if self.shoal.tick % 4 == 0:  # dashed lines march more slowly than the fish
             for item in self.scene().items():
                 if isinstance(item, Line):
                     area += self.mapFromScene(item.sceneBoundingRect()).boundingRect()
@@ -585,7 +589,7 @@ class Window(Extras, FileOps, QMainWindow):
         self.view = Pond(self.scene)
         self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.view.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        self.view.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
 
         tools = QHBoxLayout(self.view)
         tools.setAlignment(Qt.AlignHCenter | Qt.AlignTop)

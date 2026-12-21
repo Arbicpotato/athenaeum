@@ -7,6 +7,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QInputDialog, QListWidget, QListWidgetItem, QPushButton
 
 import backend
+import recycle
 from fx import Busy, Toast
 from panels import in_background
 
@@ -163,10 +164,7 @@ class BinButton(QPushButton):
         self.clicked.connect(self.open_bin)
 
     def open_bin(self):
-        if sys.platform == "win32":
-            os.startfile("shell:RecycleBinFolder")
-        else:
-            self.win.statusBar().showMessage("Opening the bin only works on Windows.")
+        recycle.show(self.win)
 
     def dragEnterEvent(self, e):
         if local_paths(e.mimeData()):
