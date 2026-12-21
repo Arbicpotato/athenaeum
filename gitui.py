@@ -1,9 +1,9 @@
 """Commit button: pick files, write a message, commit locally. Push is a separate button."""
-import os, subprocess
+import os, re, subprocess
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QVBoxLayout)
 
 from panels import in_background
@@ -33,6 +33,41 @@ def set_up(folder, url):
         git(folder, "remote", "add", "origin", url)
 
 
+def create_repo(name, visibility):
+    """Make an empty repository on GitHub with GitHub CLI and return its address."""
+    try:
+        done = subprocess.run(["gh", "repo", "create", name, f"--{visibility}"], capture_output=True, timeout=60,
+                              env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError:
+        raise OSError("GitHub CLI is not installed. Get it from cli.github.com, run 'gh auth login', "
+                      "then reopen Athenaeum.")
+    if done.returncode:
+        raise OSError((done.stderr or done.stdout).decode("utf-8", "replace").strip())
+    return done.stdout.decode("utf-8", "replace").strip()
+
+
+def ask_new_repo(win, folder):
+    """Ask for a name and visibility, then create it. Returns its address, or None if cancelled."""
+    name = os.path.basename(folder)
+    while True:
+        name, ok = QInputDialog.getText(win, "New GitHub repository", "Repository name", text=name)
+        if not ok:
+            return None
+        name = name.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or not name.strip(".-") or name.startswith("-"):
+            QMessageBox.warning(win, "Name not allowed", "Use letters, numbers, - _ and . only (no spaces).")
+            continue
+        choice, ok = QInputDialog.getItem(win, "Who can see it?", "Visibility",
+                                          ["Private (only you)", "Public (anyone)"], 0, False)
+        if not ok:
+            return None
+        try:
+            return create_repo(name, choice.split()[0].lower())
+        except (OSError, subprocess.SubprocessError) as e:
+            QMessageBox.warning(win, "Could not create the repository", str(e))
+
+
 def push(top):
     try:
         git(top, "rev-parse", "--abbrev-ref", "@{upstream}")
@@ -57,17 +92,15 @@ def show(win):
                 raise
             if Path(win.key) == Path.home():
                 return win.statusBar().showMessage("Git is not set up on your whole home folder, for safety.")
-            url, ok = QInputDialog.getText(
-                win, "Set up Git for this folder",
-                "Create an empty repository on github.com, then paste its address here.\n"
-                "Leave empty to keep commits on this PC only.")
-            if not ok:
+            url = ask_new_repo(win, win.key)
+            if not url:
                 return
-            url = url.strip()
-            if url and not url.startswith(("https://", "git@")):
-                return win.statusBar().showMessage("That is not a GitHub address. Nothing was changed.")
             set_up(win.key, url)
             top, found = changes(win.key)
+        if not git(top, "remote").strip():  # a repository that was never connected to GitHub
+            url = ask_new_repo(win, top)
+            if url:
+                git(top, "remote", "add", "origin", url)
     except FileNotFoundError:
         return win.statusBar().showMessage("Git is not installed. Get it from git-scm.com, then reopen Athenaeum.")
     except (OSError, subprocess.SubprocessError) as e:
