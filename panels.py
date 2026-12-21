@@ -1,0 +1,316 @@
+"""The file management widgets: indexed search, folder sizes, bulk rename, move box, menu editor."""
+import threading, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from PySide6.QtCore import QDir, QObject, QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtWidgets import *
+from PySide6.QtWidgets import QFileSystemModel
+
+import backend
+
+MENU = ["Open", "Open containing folder", "Add to project", "Move to...", "Rename...", "Bulk rename...",
+        "Copy path", "Who is locking this?"]
+MENU_DEFAULT = ["Open", "Add to project", "Move to...", "Rename...", "Who is locking this?"]
+
+
+class Signals(QObject):
+    done = Signal(object)
+
+
+def in_background(owner, work, finished):
+    """Run work() on a thread and call finished(result or exception) on the screen thread."""
+    signals = Signals(owner)
+    signals.done.connect(finished)
+
+    def run():
+        try:
+            result = work()
+        except Exception as e:  # shown to the person by the caller
+            result = e
+        try:
+            signals.done.emit(result)
+        except RuntimeError:
+            pass  # the window closed first
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def folder_completer(field):
+    model = QFileSystemModel(field)
+    model.setRootPath("")
+    model.setFilter(QDir.AllDirs | QDir.Drives | QDir.NoDotAndDotDot)
+    completer = QCompleter(model, field)
+    completer.setCaseSensitivity(Qt.CaseInsensitive)
+    field.setCompleter(completer)
+
+
+class MoveDialog(QDialog):
+    """Type a folder (Tab completes, Enter moves). Recent destinations are one arrow key away."""
+    def __init__(self, parent, paths, recent, start):
+        super().__init__(parent)
+        self.setWindowTitle("Move to...")
+        self.resize(560, 120)
+        col = QVBoxLayout(self)
+        col.addWidget(QLabel(f"Move {paths[0].name if len(paths) == 1 else f'{len(paths)} items'} to:"))
+        self.box = QComboBox(editable=True, insertPolicy=QComboBox.NoInsert)
+        self.box.addItems(recent or [str(start)])
+        folder_completer(self.box.lineEdit())
+        self.box.lineEdit().selectAll()
+        col.addWidget(self.box)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        browse = buttons.addButton("Browse...", QDialogButtonBox.ActionRole)
+        browse.clicked.connect(self.browse)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        col.addWidget(buttons)
+        self.box.setFocus()
+
+    def browse(self):
+        folder = QFileDialog.getExistingDirectory(self, "Destination", self.folder())
+        if folder:
+            self.box.setCurrentText(folder)
+
+    def folder(self):
+        return self.box.currentText().strip()
+
+
+class MenuEditor(QDialog):
+    """Tick the actions to keep, drag to reorder."""
+    def __init__(self, parent, chosen):
+        super().__init__(parent)
+        self.setWindowTitle("Customise right-click menu")
+        self.resize(340, 360)
+        col = QVBoxLayout(self)
+        col.addWidget(QLabel("Tick to show. Drag to reorder."))
+        self.list = QListWidget(dragDropMode=QAbstractItemView.InternalMove)
+        for name in [n for n in chosen if n in MENU] + [n for n in MENU if n not in chosen]:
+            item = QListWidgetItem(name, self.list)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if name in chosen else Qt.Unchecked)
+        col.addWidget(self.list)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        col.addWidget(buttons)
+
+    def chosen(self):
+        items = (self.list.item(i) for i in range(self.list.count()))
+        return [i.text() for i in items if i.checkState() == Qt.Checked]
+
+
+class RenamePanel(QWidget):
+    """Find and replace plus numbering, with a live preview."""
+    def __init__(self, files, apply, undo, label=str):
+        super().__init__()
+        self.files, self.apply, self.label = files, apply, label
+        col = QVBoxLayout(self)
+        self.find = QLineEdit(placeholderText="Find in file names (empty with numbering = every file)")
+        self.swap = QLineEdit(placeholderText="Replace with ({n} puts the number here)")
+        col.addWidget(self.find)
+        col.addWidget(self.swap)
+        row = QHBoxLayout()
+        self.number = QCheckBox("Add numbering")
+        self.start = QSpinBox(minimum=0, maximum=999999, value=1, prefix="start ")
+        self.digits = QSpinBox(minimum=1, maximum=8, value=2, suffix=" digits")
+        self.before = QCheckBox("Number first")
+        for w in (self.number, self.start, self.digits, self.before):
+            row.addWidget(w)
+        row.addStretch(1)
+        col.addLayout(row)
+        self.preview = QPlainTextEdit(readOnly=True)
+        col.addWidget(self.preview)
+        for text, fn in (("Rename files", self.rename), ("Undo last rename", undo)):
+            button = QPushButton(text, autoDefault=False)
+            button.clicked.connect(fn)
+            col.addWidget(button)
+        for signal in (self.find.textChanged, self.swap.textChanged, self.number.toggled,
+                       self.start.valueChanged, self.digits.valueChanged, self.before.toggled):
+            signal.connect(lambda *_: self.show_plan())
+        self.show_plan()
+
+    def plan(self):
+        return backend.plan_rename(self.files(), self.find.text(), self.swap.text(), self.number.isChecked(),
+                                   self.start.value(), self.digits.value(), self.before.isChecked())
+
+    def show_plan(self):
+        lines = [f"{self.label(a)}  →  {b.name}" for a, b in self.plan()]
+        self.preview.setPlainText("\n".join(lines) or "Nothing to rename. Names that would clash are skipped.")
+
+    def rename(self):
+        pairs = self.plan()
+        if pairs and QMessageBox.question(self, "Rename", f"Rename {len(pairs)} files? Imports inside your code "
+                                          "are not updated.") == QMessageBox.Yes:
+            self.apply(pairs)
+
+
+class SizeProxy(QSortFilterProxyModel):
+    """The file list with real folder sizes, worked out in the background, and sorting by them."""
+    ready = Signal(int, str, object)
+
+    def __init__(self, model):
+        super().__init__()
+        self.sizes, self.pending, self.generation = {}, {}, 0
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.setSourceModel(model)
+        self.later = QTimer(self, singleShot=True, interval=300, timeout=self.invalidate)
+        self.ready.connect(self.store)
+
+    def reset(self):
+        """Called on every folder change: forget queued work so sizes are fresh and relevant."""
+        self.generation += 1
+        for job in self.pending.values():
+            job.cancel()
+        self.sizes, self.pending = {}, {}
+
+    def request(self, path):
+        if path in self.sizes or path in self.pending:
+            return
+        run = self.generation
+
+        def work():
+            size = backend.folder_size(path, lambda: run != self.generation)
+            if run == self.generation:
+                self.ready.emit(run, path, size)
+
+        self.pending[path] = self.pool.submit(work)
+
+    def store(self, run, path, size):
+        if run == self.generation:
+            self.sizes[path] = size
+            self.pending.pop(path, None)
+            if not self.later.isActive():
+                self.later.start()
+
+    def data(self, index, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and index.column() == 1:
+            source = self.mapToSource(index)
+            if self.sourceModel().isDir(source):
+                path = self.sourceModel().filePath(source)
+                self.request(path)
+                return backend.human(self.sizes[path]) if path in self.sizes else "counting..."
+        return super().data(index, role)
+
+    def size_of(self, source):
+        model = self.sourceModel()
+        if not model.isDir(source):
+            return model.size(source)
+        path = model.filePath(source)
+        self.request(path)
+        return self.sizes.get(path, -1)
+
+    def lessThan(self, left, right):
+        model, column = self.sourceModel(), left.column()
+        if column == 1:
+            return self.size_of(left) < self.size_of(right)
+        if column == 3:
+            return model.lastModified(left) < model.lastModified(right)
+        folders = model.isDir(left), model.isDir(right)
+        if folders[0] != folders[1]:  # folders stay together at the top
+            return folders[0] == (self.sortOrder() == Qt.AscendingOrder)
+        return str(model.data(left)).casefold() < str(model.data(right)).casefold()
+
+    def close(self):
+        self.reset()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+class Row(QTreeWidgetItem):
+    def __lt__(self, other):
+        column = self.treeWidget().sortColumn()
+        key = Qt.UserRole + 1
+        a, b = self.data(column, key), other.data(column, key)
+        return a < b if a is not None and b is not None else self.text(column).casefold() < other.text(column).casefold()
+
+
+class SearchPanel(QWidget):
+    """Instant search over our own index, with type, size and date filters."""
+    SIZES = {"Any size": 0, "Over 1 MB": 1 << 20, "Over 10 MB": 10 << 20, "Over 100 MB": 100 << 20,
+             "Over 1 GB": 1 << 30}
+    DATES = {"Any date": 0, "Past day": 1, "Past week": 7, "Past month": 31, "Past year": 366}
+
+    def __init__(self, database, roots, activated, menu, add_root):
+        super().__init__()
+        self.database, self.roots, self.index = database, roots, backend.Index(database)
+        self.stop, self.busy, self.again = threading.Event(), False, False
+        col = QVBoxLayout(self)
+        col.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        self.text = QLineEdit(placeholderText="Search all files (Ctrl+F)", clearButtonEnabled=True)
+        row.addWidget(self.text, 1)
+        self.kind, self.size, self.date = QComboBox(), QComboBox(), QComboBox()
+        self.kind.addItems(["Any type", "Folders", *backend.KINDS])
+        self.size.addItems(list(self.SIZES))
+        self.date.addItems(list(self.DATES))
+        for box in (self.kind, self.size, self.date):
+            box.currentIndexChanged.connect(self.run)
+            row.addWidget(box)
+        for text, fn in (("Re-index", self.reindex), ("Index another folder...", add_root)):
+            button = QPushButton(text)
+            button.clicked.connect(fn)
+            row.addWidget(button)
+        col.addLayout(row)
+        self.note = QLabel("")
+        col.addWidget(self.note)
+        self.results = QTreeWidget(rootIsDecorated=False, sortingEnabled=True,
+                                   selectionMode=QAbstractItemView.ExtendedSelection)
+        self.results.setHeaderLabels(["Name", "Folder", "Size", "Modified"])
+        self.results.sortByColumn(3, Qt.DescendingOrder)
+        self.results.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.results.header().setStretchLastSection(False)
+        self.results.setColumnWidth(0, 260)
+        self.results.setColumnWidth(3, 130)
+        self.results.itemActivated.connect(lambda i, _: activated(Path(i.data(0, Qt.UserRole))))
+        self.results.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.results.customContextMenuRequested.connect(
+            lambda pos: menu(self.selected(), self.results.viewport().mapToGlobal(pos)))
+        col.addWidget(self.results)
+        self.wait = QTimer(self, singleShot=True, interval=150, timeout=self.run)
+        self.text.textChanged.connect(lambda _: self.wait.start())
+        QTimer(self, interval=600_000, timeout=self.reindex).start()
+
+    def active(self):
+        return bool(self.text.text().strip() or self.kind.currentIndex() or self.size.currentIndex()
+                    or self.date.currentIndex())
+
+    def selected(self):
+        return [Path(i.data(0, Qt.UserRole)) for i in self.results.selectedItems()]
+
+    def run(self):
+        self.results.setVisible(self.active())
+        if not self.active():
+            return
+        found = self.index.search(self.text.text(), self.kind.currentText(), self.SIZES[self.size.currentText()],
+                                  self.DATES[self.date.currentText()])
+        self.results.setSortingEnabled(False)
+        self.results.clear()
+        for path, size, mtime, folder in found:
+            p = Path(path)
+            row = Row([p.name, str(p.parent), "" if folder else backend.human(size),
+                       time.strftime("%d %b %Y %H:%M", time.localtime(mtime))])
+            row.setData(0, Qt.UserRole, path)
+            row.setData(2, Qt.UserRole + 1, size)
+            row.setData(3, Qt.UserRole + 1, mtime)
+            self.results.addTopLevelItem(row)
+        self.results.setSortingEnabled(True)
+        more = " (the 500 newest; narrow the search to see others)" if len(found) == 500 else ""
+        self.note.setText(f"{len(found)} results{more}" + ("  ·  still indexing" if self.busy else ""))
+
+    def reindex(self):
+        if self.busy:
+            self.again = True
+            return
+        self.busy = True
+        self.note.setText("Indexing...")
+        roots = self.roots()
+        in_background(self, lambda: backend.Index(self.database).build(roots, self.stop.is_set), self.indexed)
+
+    def indexed(self, result):
+        self.busy = False
+        self.note.setText(f"Indexing failed: {result}" if isinstance(result, Exception)
+                          else f"{result:,} items indexed")
+        if self.active():
+            self.run()
+        if self.again:
+            self.again = False
+            self.reindex()

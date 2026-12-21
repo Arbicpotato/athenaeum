@@ -1,0 +1,592 @@
+"""Everything that is not a widget: links, database, file index, renaming, locks, local AI."""
+import ctypes, difflib, json, math, os, re, shutil, sqlite3, sys, time, urllib.error, urllib.request, uuid, zipfile
+from pathlib import Path
+
+CODE = set(".py .js .jsx .ts .tsx .html .css .scss .md .java .kt .cs .c .h .cpp .hpp .go .rs "
+           ".php .rb .swift .dart .vue .svelte .sql .sh .ps1 .psm1 .bat .json .yaml .yml .toml .xml".split())
+IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp"}
+CONFIG = {".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg"}
+SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
+INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin", "system volume information"}
+LIMIT = 150  # shortcut: larger projects are truncated; add folder grouping when this gets in the way
+BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+# ---------------------------------------------------------------- scanning and links
+
+def scan(root, limit=LIMIT):
+    found = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP)
+        for n in sorted(names):
+            found.append(Path(folder, n))
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def collect(paths, limit=LIMIT):
+    """Files for a hand-picked project: files as given, folders expanded."""
+    found = {}
+    for p in map(Path, paths):
+        for f in (scan(p, limit) if p.is_dir() else [p] if p.is_file() else []):
+            found[f] = None
+    return list(found)[:limit]
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
+JS = (".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".json")
+TYPED = {".cs": {".cs"}, ".swift": {".swift"}, ".java": {".java", ".kt"}, ".kt": {".java", ".kt"}, ".go": {".go"}}
+DECLARE = re.compile(r"\b(?:class|interface|struct|enum|record|protocol|object|type)\s+([A-Z]\w{2,})")
+
+
+def _specs(ext, text):
+    """Strings in a file that may name another file. Each is a path without a fixed base."""
+    specs = re.findall(r"""["'`]([^"'`\n]{1,200})["'`]""", text)
+    specs = [s for s in specs if s.startswith((".", "package:", "@/"))
+             or Path(s).suffix.lower() in CODE | IMAGES]
+    if ext == ".md":
+        specs += re.findall(r"\]\(([^)\s#]+)", text)
+    if ext == ".py":
+        for base, names in re.findall(r"^\s*from\s+([.\w]+)\s+import\s+\(?([\w ,]+)", text, re.M):
+            dots = len(base) - len(base.lstrip("."))
+            prefix = ("./" + "../" * (dots - 1)) if dots else ""
+            mod = prefix + base.lstrip(".").replace(".", "/")
+            specs.append(mod)
+            specs += [f"{mod.rstrip('/')}/{n.split()[0]}" if mod else n.split()[0]
+                      for n in names.split(",") if n.strip()]
+        for group in re.findall(r"^\s*import\s+([\w. ,]+)", text, re.M):
+            specs += [n.split()[0].replace(".", "/") for n in group.split(",") if n.strip()]
+    elif ext in {".java", ".kt"}:
+        specs += [s.replace(".", "/") for s in re.findall(r"^\s*import\s+(?:static\s+)?([\w.]+)", text, re.M)]
+    elif ext in {".c", ".h", ".cpp", ".hpp"}:
+        specs += re.findall(r"^\s*#\s*include\s*<([^>\n]+)>", text, re.M)
+    elif ext == ".rs":
+        specs += re.findall(r"^\s*(?:pub\s+)?mod\s+(\w+)\s*;", text, re.M)
+        for use in re.findall(r"^\s*(?:pub\s+)?use\s+crate::([\w:]+)", text, re.M):
+            parts = use.split("::")
+            specs += ["src/" + "/".join(parts[:n]) for n in range(len(parts), 0, -1)]
+    elif ext == ".php":
+        specs += [s.replace("\\", "/") for s in re.findall(r"^\s*use\s+([\w\\]+)", text, re.M)]
+    elif ext == ".rb":
+        specs += re.findall(r"""\brequire(?:_relative)?\s*\(?\s*["']([^"'\n]+)""", text)
+    elif ext in {".css", ".scss"}:
+        specs += re.findall(r"""@(?:import|use|forward)\s+["']([^"'\n]+)""", text)
+        specs += re.findall(r"url\(\s*([^\"')\s]+)", text)
+    elif ext == ".sql":
+        specs += re.findall(r"^\s*(?:\\i|\\ir|source|:r|@@?)\s+([^\s;]+)", text, re.M | re.I)
+    elif ext in {".sh", ".ps1", ".psm1", ".bat"}:
+        specs += re.findall(r"(?:^|[;&|]\s*)\s*(?:source|\.|&|bash|sh|call|Import-Module)\s+([^\s;|&]+)", text, re.M | re.I)
+        specs += re.findall(r"(?:^|\s)(\.{1,2}[\\/][^\s;|&\"']+)", text)
+    elif ext in {".yaml", ".yml", ".toml"}:
+        specs += [s for s in re.findall(r"[:=-]\s+([\w./\\-]+\.\w+)\s*$", text, re.M)]
+    return specs
+
+
+def _candidates(path, ext):
+    tries = [path, path + ext]
+    if ext in {".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte"}:
+        tries += [path + e for e in JS] + [os.path.join(path, "index" + e) for e in JS]
+    elif ext == ".rs":
+        tries.append(os.path.join(path, "mod.rs"))
+    elif ext == ".py":
+        tries.append(os.path.join(path, "__init__.py"))
+    elif ext in {".css", ".scss"}:
+        head, tail = os.path.split(path)
+        tries += [path + ".scss", path + ".css", os.path.join(head, "_" + tail),
+                  os.path.join(head, "_" + tail + ".scss"), os.path.join(path, "_index.scss")]
+    elif ext in {".java", ".kt"}:
+        tries += [path + ".java", path + ".kt"]
+    return tries
+
+
+def find_links(root, files):
+    """Return {(user, used)}. shortcut: pattern matching, not a real parser per language."""
+    root = Path(root)
+    by_path = {_norm(f): f for f in files}
+    texts, links = {}, set()
+    for f in files:
+        try:
+            if f.suffix.lower() in CODE and f.stat().st_size <= 500_000:
+                texts[f] = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+    def suffix_match(spec, ext):
+        """Java, PHP and C/C++ name files from a source root that we do not know."""
+        for want in _candidates(os.path.normcase(os.path.normpath(spec)), ext):
+            hits = [f for k, f in by_path.items() if k.endswith(os.sep + want)]
+            if len(hits) == 1:
+                return hits[0]
+
+    go_module = ""
+    for f in files:
+        if f.name == "go.mod":
+            found = re.search(r"^module\s+(\S+)", read_text(f) or _plain(f), re.M)
+            go_module = found.group(1) if found else ""
+
+    for f, text in texts.items():
+        ext = f.suffix.lower()
+        for spec in _specs(ext, text):
+            spec = spec.replace("\\", "/")
+            bases = [f.parent, root]
+            if spec.startswith("package:"):  # Dart
+                spec, bases = spec.split("/", 1)[-1], [root / "lib"]
+            elif spec.startswith("@/"):  # common JS alias for src/
+                spec, bases = spec[2:], [root / "src", root]
+            spec = spec.lstrip("/")
+            hit = None
+            for base in bases:
+                tries = _candidates(os.path.normpath(os.path.join(base, spec)), ext)
+                hit = next((by_path[k] for k in map(os.path.normcase, tries) if k in by_path), None)
+                if hit:
+                    break
+            if not hit and "/" in spec and not spec.startswith(".") and ext in {".java", ".kt", ".php", ".c", ".cpp", ".h", ".hpp"}:
+                hit = suffix_match(spec, ext)
+            if hit and hit != f:
+                links.add((f, hit))
+        if ext == ".go" and go_module:
+            for pkg in re.findall(r'"%s/([^"\n]+)"' % re.escape(go_module), text):
+                folder = _norm(root / pkg)
+                links |= {(f, g) for g in texts if g.suffix == ".go" and _norm(g.parent) == folder and g != f}
+
+    # C#, Swift, Java, Kotlin and Go use each other's types without naming the file.
+    declared = {}
+    for f, text in texts.items():
+        if f.suffix.lower() in TYPED:
+            for name in DECLARE.findall(text):
+                declared.setdefault(name, set()).add(f)
+    if declared:
+        for f, text in texts.items():
+            allowed = TYPED.get(f.suffix.lower())
+            if not allowed:
+                continue
+            bare = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+            for word in set(re.findall(r"\b[A-Z]\w{2,}\b", bare)):
+                owners = declared.get(word, ())
+                if len(owners) == 1:  # the same name declared twice would be a coin toss
+                    owner = next(iter(owners))
+                    if owner != f and owner.suffix.lower() in allowed:
+                        links.add((f, owner))
+    return links
+
+
+def _plain(f):
+    try:
+        return f.read_text(encoding="utf-8", errors="ignore") if f.stat().st_size <= 2_000_000 else ""
+    except OSError:
+        return ""
+
+
+def read_text(f):
+    """Plain text of a document, PDF or config file; empty when it cannot be read."""
+    ext = f.suffix.lower()
+    try:
+        if f.stat().st_size > 2_000_000:
+            return ""
+        if ext == ".pdf":
+            from PySide6.QtPdf import QPdfDocument
+            doc = QPdfDocument(None)
+            doc.load(str(f))
+            return "\n".join(doc.getAllText(i).text() for i in range(doc.pageCount()))
+        if ext == ".docx":
+            with zipfile.ZipFile(f) as z:
+                xml = z.read("word/document.xml").decode("utf-8", "ignore")
+                return re.sub(r"<[^>]+>", "", xml.replace("</w:p>", "\n"))
+        if ext in {".txt", ".md"} | CONFIG:
+            return _plain(f)
+    except (OSError, KeyError, ImportError, zipfile.BadZipFile):
+        pass
+    return ""
+
+
+def find_mentions(files):
+    found = set()
+    for f in files:
+        text = read_text(f).lower()
+        for g in files if text else ():
+            if g != f and len(g.name) > 4 and re.search(rf"(?<![\w.-]){re.escape(g.name.lower())}(?![\w-])", text):
+                found.add((f, g))
+    return found
+
+
+def _core(stem):
+    """'test_report-final (2)' and 'report' should compare equal."""
+    s = stem.lower()
+    s = re.sub(r"^test[_\- ]|[_\-. ](test|spec|final|draft|copy|old|new|v\d+)$| \(\d+\)$| - copy$", "", s)
+    s = re.sub(r"[_\-. ](test|spec|final|draft|copy|old|new|v\d+)$", "", s)
+    return re.sub(r"[_\-. ]", "", s)
+
+
+def find_guesses(files, known, per_file=2):
+    """{(a, b): reason} from similar names, folders and edit times. Guesses until the user accepts."""
+    taken = {frozenset(p) for p in known}
+    found, count = {}, {}
+
+    def offer(a, b, reason):
+        if a == b or frozenset((a, b)) in taken or count.get(a, 0) >= per_file or count.get(b, 0) >= per_file:
+            return
+        taken.add(frozenset((a, b)))
+        found[(a, b)] = reason
+        count[a], count[b] = count.get(a, 0) + 1, count.get(b, 0) + 1
+
+    cores = [(f, _core(f.stem)) for f in files]
+    cores = [(f, c) for f, c in cores if len(c) > 2 and c not in {"index", "init", "main", "readme", "__init__"}]
+    for same_folder in (True, False):  # nearest first
+        for i, (a, x) in enumerate(cores):
+            for b, y in cores[i + 1:]:
+                if x == y and (a.parent == b.parent) == same_folder:
+                    offer(a, b, "same name")
+    for i, (a, x) in enumerate(cores):
+        for b, y in cores[i + 1:]:
+            if a.parent == b.parent and min(len(x), len(y)) > 4 and x.rstrip("0123456789") != y.rstrip("0123456789") \
+                    and difflib.SequenceMatcher(None, x, y).ratio() >= 0.8:
+                offer(a, b, "similar name")
+    folders = {}
+    for f in files:
+        try:
+            folders.setdefault(f.parent, []).append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+    for group in folders.values():
+        group.sort()
+        runs = [[group[0]]]
+        for item in group[1:]:
+            if item[0] - runs[-1][-1][0] <= 120:
+                runs[-1].append(item)
+            else:
+                runs.append([item])
+        for run in runs:  # exactly two: a whole folder copied at once tells us nothing
+            if len(run) == 2 and run[0][1].suffix != run[1][1].suffix:
+                offer(run[0][1], run[1][1], "edited together")
+    return found
+
+
+# ---------------------------------------------------------------- local AI
+
+OLLAMA = "http://127.0.0.1:11434"  # this computer only; file contents never leave it
+
+
+def ai_suggest(files, known, url=OLLAMA, model="nomic-embed-text", threshold=0.75, limit=20):
+    """{(a, b): 'AI 82%'} for files with similar contents. Raises OSError if no local model answers."""
+    texts = {f: (read_text(f) or (_plain(f) if f.suffix.lower() in CODE else ""))[:4000] for f in files}
+    texts = {f: t for f, t in texts.items() if len(t.strip()) > 40}
+    if len(texts) < 2:
+        return {}
+    body = json.dumps({"model": model, "input": [f"{f.name}\n{t}" for f, t in texts.items()], "truncate": True})
+    request = urllib.request.Request(url + "/api/embed", body.encode(), {"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never send files to a proxy
+    try:
+        with opener.open(request, timeout=300) as reply:
+            vectors = json.load(reply)["embeddings"]
+    except urllib.error.HTTPError as e:
+        raise OSError(f"The local model refused the request ({e.code}). Run: ollama pull {model}") from e
+    except (KeyError, ValueError) as e:
+        raise OSError("The local model sent an unexpected answer.") from e
+    unit = []
+    for v in vectors:
+        size = math.sqrt(sum(x * x for x in v)) or 1
+        unit.append([x / size for x in v])
+    taken = {frozenset(p) for p in known}
+    names = list(texts)
+    scored = [(sum(p * q for p, q in zip(unit[i], unit[j])), names[i], names[j])
+              for i in range(len(unit)) for j in range(i + 1, len(unit))]
+    scored.sort(key=lambda s: -s[0])
+    good = [(s, a, b) for s, a, b in scored if s >= threshold and frozenset((a, b)) not in taken]
+    return {(a, b): f"AI {score:.0%}" for score, a, b in good[:limit]}
+
+
+# ---------------------------------------------------------------- database
+
+def _inside(path, folder):
+    """path with folder's prefix, or None when it is not that folder or inside it."""
+    a, b = os.path.normcase(path), os.path.normcase(folder)
+    if a == b:
+        return ""
+    return path[len(folder):] if a.startswith(b.rstrip("/\\") + os.sep) else None
+
+
+def remap(saved, old, new):
+    """Carry notes, statuses, positions, lines and memberships from old to new, in every project."""
+    old, new = str(old), str(new)
+
+    def move(p):
+        rest = _inside(p, old)
+        return p if rest is None else new + rest
+
+    for key in list(saved):
+        d = saved[key]
+        for name in ("status", "notes", "pos"):
+            if name in d:
+                d[name] = {move(k): v for k, v in d[name].items()}
+        for name in ("links", "removed", "rejected"):
+            if name in d:
+                d[name] = [[move(x) for x in pair] for pair in d[name]]
+        if "labels" in d:
+            d["labels"] = [[move(a), move(b), text] for a, b, text in d["labels"]]
+        if "extra" in d:
+            d["extra"] = [move(x) for x in d["extra"]]
+        if not d.get("virtual") and move(key) != key and move(key) not in saved:
+            saved[move(key)] = saved.pop(key)
+
+
+class Store:
+    """Projects and settings in SQLite. Takes over ~/.filemap.json from the earlier version once."""
+
+    def __init__(self, path, old_json=None):
+        self.db = sqlite3.connect(str(path), timeout=10)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS projects (key TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.projects = {k: json.loads(v) for k, v in self.db.execute("SELECT key, data FROM projects ORDER BY rowid")}
+        self.settings = {k: json.loads(v) for k, v in self.db.execute("SELECT name, value FROM settings")}
+        if old_json and not self.projects and not self.settings:
+            try:
+                old = json.loads(Path(old_json).read_text(encoding="utf-8"))
+                self.settings = old.pop("_settings", {})
+                self.projects = old
+                self.save()
+            except (OSError, ValueError):
+                pass
+
+    def save(self):
+        with self.db:  # one transaction: a crash keeps the previous state
+            self.db.execute("DELETE FROM projects")
+            self.db.executemany("INSERT INTO projects VALUES (?, ?)",
+                                [(k, json.dumps(v)) for k, v in self.projects.items()])
+            self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                                [(k, json.dumps(v)) for k, v in self.settings.items()])
+
+
+# ---------------------------------------------------------------- file name index
+
+KINDS = {"Documents": ".pdf .doc .docx .txt .md .rtf .odt .xls .xlsx .csv .ppt .pptx".split(),
+         "Images": sorted(IMAGES), "Audio": ".mp3 .wav .flac .m4a .ogg .aac".split(),
+         "Video": ".mp4 .mkv .avi .mov .webm .wmv".split(), "Code": sorted(CODE - CONFIG - {".md"}),
+         "Archives": ".zip .rar .7z .tar .gz".split(), "Programs": ".exe .msi .bat .cmd .apk".split()}
+
+
+class Index:
+    """Our own file name index. Each thread makes its own Index on the same database file."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(str(path), timeout=30)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, name TEXT, ext TEXT, "
+                        "size INTEGER, mtime REAL, folder INTEGER, seen INTEGER)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS by_time ON files (mtime)")
+
+    def build(self, roots, stop=lambda: False):
+        run, rows, total = time.time_ns(), [], 0
+
+        def flush():
+            with self.db:
+                self.db.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?)", rows)
+            rows.clear()
+
+        stack = [str(r) for r in roots]
+        while stack:
+            if stop():
+                return total
+            try:
+                with os.scandir(stack.pop()) as entries:
+                    for e in entries:
+                        try:
+                            folder = e.is_dir(follow_symlinks=False)
+                            info = e.stat(follow_symlinks=False)
+                            e.path.encode("utf-8")
+                        except (OSError, UnicodeError):
+                            continue
+                        if folder:
+                            if e.name.lower() in INDEX_SKIP:
+                                continue
+                            stack.append(e.path)
+                        rows.append((e.path, e.name.casefold(), os.path.splitext(e.name)[1].lower(),
+                                     0 if folder else info.st_size, info.st_mtime, int(folder), run))
+                        total += 1
+            except OSError:
+                continue
+            if len(rows) >= 2000:
+                flush()
+        flush()
+        with self.db:  # drop what has disappeared under the folders just walked
+            for r in roots:
+                self.db.execute("DELETE FROM files WHERE seen < ? AND path LIKE ? ESCAPE '!'",
+                                (run, _like(str(r).rstrip("/\\") + os.sep) + "%"))
+        return total
+
+    def search(self, text="", kind="", min_size=0, days=0, limit=500):
+        where, args = [], []
+        for word in text.casefold().split():
+            where.append("name LIKE ? ESCAPE '!'")
+            args.append(f"%{_like(word)}%")
+        if kind == "Folders":
+            where.append("folder = 1")
+        elif kind in KINDS:
+            where.append(f"ext IN ({','.join('?' * len(KINDS[kind]))}) AND folder = 0")
+            args += KINDS[kind]
+        if min_size:
+            where.append("size >= ? AND folder = 0")
+            args.append(min_size)
+        if days:
+            where.append("mtime >= ?")
+            args.append(time.time() - days * 86400)
+        sql = "SELECT path, size, mtime, folder FROM files"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return self.db.execute(sql + " ORDER BY mtime DESC LIMIT ?", args + [limit]).fetchall()
+
+    def moved(self, old, new):
+        old, new = str(old), str(new)
+        with self.db:
+            rows = self.db.execute("SELECT * FROM files WHERE path = ? OR path LIKE ? ESCAPE '!'",
+                                   (old, _like(old + os.sep) + "%")).fetchall()
+            for path, name, ext, size, mtime, folder, seen in rows:
+                self.db.execute("DELETE FROM files WHERE path = ?", (path,))
+                target = new + path[len(old):]
+                if path == old:
+                    name, ext = os.path.basename(new).casefold(), os.path.splitext(new)[1].lower()
+                self.db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?)",
+                                (target, name, ext, size, mtime, folder, seen))
+
+
+def _like(s):
+    return s.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def folder_size(path, stop=lambda: False):
+    total, stack = 0, [str(path)]
+    while stack and not stop():
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for e in entries:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def human(size):
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+# ---------------------------------------------------------------- renaming and moving
+
+def _natural(p):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(p))]
+
+
+def plan_rename(files, find="", replace="", number=False, start=1, digits=2, before=False):
+    """[(old, new)] that are safe to apply. With numbering, {n} in 'replace' places the number."""
+    if not find and not number:
+        return []
+    wanted, n = [], start
+    for f in sorted({Path(f) for f in files if Path(f).exists()}, key=_natural):
+        if find and find not in f.name:
+            continue
+        num = str(n).zfill(digits)
+        name = f.name.replace(find, replace.replace("{n}", num) if number else replace) if find else f.name
+        if number and not (find and "{n}" in replace):
+            stem, suffix = os.path.splitext(name) if f.is_file() else (name, "")
+            name = f"{num}_{stem}{suffix}" if before else f"{stem}_{num}{suffix}"
+        n += 1
+        if name != f.name and name.strip(". ") and not BAD_NAME.search(name):
+            wanted.append((f, f.with_name(name)))
+    sources = [a for a, _ in wanted]  # never a folder together with something inside it
+    wanted = [(a, b) for a, b in wanted if not any(p in sources for p in a.parents)]
+    while True:  # a file that cannot move still occupies its name, so repeat until stable
+        sources = {_norm(a) for a, _ in wanted}
+        targets = [_norm(b) for _, b in wanted]
+        safe = [(a, b) for a, b in wanted
+                if targets.count(_norm(b)) == 1 and (not b.exists() or _norm(b) in sources)]
+        if len(safe) == len(wanted):
+            return safe
+        wanted = safe
+
+
+def apply_rename(pairs):
+    """Rename through temporary names so 1->2, 2->3 works. Returns (done, errors)."""
+    staged, done, errors = [], [], []
+    for a, b in pairs:
+        temp = a.with_name(f".renaming-{uuid.uuid4().hex[:8]}-{len(staged)}")
+        try:
+            a.rename(temp)
+            staged.append((a, b, temp))
+        except OSError as e:
+            errors.append((a, e))
+    for a, b, temp in staged:
+        try:
+            if b.exists():
+                raise FileExistsError(f"{b.name} already exists")
+            temp.rename(b)
+            done.append((a, b))
+        except OSError as e:
+            errors.append((a, e))
+            if not a.exists():
+                temp.rename(a)
+    return done, errors
+
+
+def move(source, folder):
+    """Move into folder without overwriting. Returns the new path or raises OSError."""
+    source, folder = Path(source), Path(folder)
+    target = folder / source.name
+    if not folder.is_dir():
+        raise OSError("That destination folder does not exist.")
+    if target.exists():
+        raise OSError(f"{source.name} already exists there.")
+    if source.is_dir() and (folder.resolve() == source.resolve() or source.resolve() in folder.resolve().parents):
+        raise OSError("A folder cannot be moved into itself.")
+    shutil.move(str(source), str(target))
+    return target
+
+
+# ---------------------------------------------------------------- who is locking a file (Windows)
+
+WCHAR = ctypes.c_uint16  # Windows wide characters are 2 bytes everywhere
+
+
+class _Process(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint32), ("start_low", ctypes.c_uint32), ("start_high", ctypes.c_uint32),
+                ("app", WCHAR * 256), ("service", WCHAR * 64), ("type", ctypes.c_uint32),
+                ("status", ctypes.c_uint32), ("session", ctypes.c_uint32), ("restartable", ctypes.c_int32)]
+
+
+def lockers(path):
+    """[(app name, pid)] holding a file open, via the Windows Restart Manager. None if unavailable."""
+    if sys.platform != "win32":
+        return None
+    rm = ctypes.WinDLL("rstrtmgr")
+    session, key = ctypes.c_uint32(), ctypes.create_unicode_buffer(33)
+    if rm.RmStartSession(ctypes.byref(session), 0, key):
+        return None
+    try:
+        names = (ctypes.c_wchar_p * 1)(str(path))
+        if rm.RmRegisterResources(session, 1, names, 0, None, 0, None):
+            return None
+        needed, count, reason = ctypes.c_uint32(), ctypes.c_uint32(0), ctypes.c_uint32()
+        code = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), None, ctypes.byref(reason))
+        for _ in range(3):
+            if code != 234:  # ERROR_MORE_DATA
+                break
+            count = ctypes.c_uint32(needed.value)
+            found = (_Process * count.value)()
+            code = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), found, ctypes.byref(reason))
+            if code == 0:
+                return [(bytes(p.app).decode("utf-16-le").split("\0")[0], p.pid) for p in found[:count.value]]
+        return [] if code == 0 else None
+    finally:
+        rm.RmEndSession(session)
