@@ -15,6 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
+from fileops import FileOps
 from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
 from backend import CODE, CONFIG, IMAGES, LIMIT, find_links, scan
 from panels import JOBS, suggest_links, MENU_DEFAULT, MenuEditor, MoveDialog, RenamePanel, SearchPanel, SizeProxy, folder_completer, in_background
@@ -536,7 +537,7 @@ class Pond(QGraphicsView):
         self.scale(k, k)
 
 
-class Window(QMainWindow):
+class Window(FileOps, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(" ")  # a space: an empty title would show "python"
@@ -739,6 +740,7 @@ class Window(QMainWindow):
             QShortcut(QKeySequence(keys), self, fn)
         self.apply_theme()
         self.set_mode(False)
+        self.setup_fileops()
         self.finder.reindex()
 
     def back(self):
@@ -774,7 +776,8 @@ class Window(QMainWindow):
             ("Add project folder", "", lambda: (self.mode.setChecked(True), self.choose())),
             ("Rename selected file", "F2", lambda: self.rename_one(self.selection())),
             ("Move selected files", "Ctrl+Shift+M", lambda: self.move_to(self.selection())),
-            ("Undo last rename", "", self.undo),
+            ("Undo last change", "Ctrl+Z", self.undo),
+            *self.file_commands(),
             ("Back to previous folder", "Alt+Left", self.back),
             ("Enter or leave full screen", "F11", self.full_screen),
             ("Close the app", "Alt+F4", self.close),
@@ -834,6 +837,10 @@ class Window(QMainWindow):
                 pins.addItem(item)
         pins.itemClicked.connect(lambda i: self.go(i.data(Qt.UserRole)))
         inner.addWidget(pins)
+        inner.addWidget(QLabel("Drives", objectName="head"))
+        self.drives = QListWidget()
+        self.drives.itemClicked.connect(lambda i: (self.finder.text.clear(), self.go(i.data(Qt.UserRole))))
+        inner.addWidget(self.drives)
         inner.addWidget(QLabel("Projects", objectName="head"))
         self.shortcuts.itemClicked.connect(lambda i: self.add_project(i.data(Qt.UserRole)))
         inner.addWidget(self.shortcuts)
@@ -959,7 +966,13 @@ class Window(QMainWindow):
 
     def file_menu(self, paths, pos):
         if paths:
-            self.build_menu(paths).exec(pos)
+            menu = self.build_menu(paths)
+        elif self.current_folder():
+            menu = QMenu(self)
+        else:
+            return
+        self.add_file_actions(menu, paths)
+        menu.exec(pos)
 
     def missing_menu(self, path, pos):
         menu = QMenu(self)
@@ -1061,7 +1074,11 @@ class Window(QMainWindow):
     def undo(self):
         if not self.history:
             return self.statusBar().showMessage("Nothing to undo.")
-        self.apply_names([(b, a) for a, b in self.history.pop()], remember=False)
+        last = self.history.pop()
+        if callable(last):  # delete, paste, new item: these know how to reverse themselves
+            self.history.append(last)
+            return last()
+        self.apply_names([(b, a) for a, b in last], remember=False)
 
     def paths_changed(self, pairs):
         """After a move or rename: carry notes, lines, projects, open tabs and the search index along."""
