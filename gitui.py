@@ -1,8 +1,9 @@
 """Commit button: pick files, write a message, commit locally. Push is a separate button."""
 import os, subprocess
+from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
                                QVBoxLayout)
 
 from panels import in_background
@@ -25,6 +26,21 @@ def changes(folder):
     return top, [(item[:2], item[3:]) for item in out.split("\0") if item]
 
 
+def set_up(folder, url):
+    """Turn a plain folder into a repository, connected to url if one is given."""
+    git(folder, "init", "-b", "main")
+    if url:
+        git(folder, "remote", "add", "origin", url)
+
+
+def push(top):
+    try:
+        git(top, "rev-parse", "--abbrev-ref", "@{upstream}")
+    except OSError:  # first push of a branch has nowhere set to go yet
+        return git(top, "push", "-u", "origin", "HEAD")
+    return git(top, "push")
+
+
 def commit(top, files, message):
     git(top, "add", "--", *files)
     git(top, "commit", "-m", message, "--", *files)  # only the ticked files, even if others were staged
@@ -34,7 +50,26 @@ def show(win):
     if not (win.key and os.path.isdir(win.key)):
         return win.statusBar().showMessage("Open a project folder first.")
     try:
-        top, found = changes(win.key)
+        try:
+            top, found = changes(win.key)
+        except OSError as e:
+            if "not a git repository" not in str(e):
+                raise
+            if Path(win.key) == Path.home():
+                return win.statusBar().showMessage("Git is not set up on your whole home folder, for safety.")
+            url, ok = QInputDialog.getText(
+                win, "Set up Git for this folder",
+                "Create an empty repository on github.com, then paste its address here.\n"
+                "Leave empty to keep commits on this PC only.")
+            if not ok:
+                return
+            url = url.strip()
+            if url and not url.startswith(("https://", "git@")):
+                return win.statusBar().showMessage("That is not a GitHub address. Nothing was changed.")
+            set_up(win.key, url)
+            top, found = changes(win.key)
+    except FileNotFoundError:
+        return win.statusBar().showMessage("Git is not installed. Get it from git-scm.com, then reopen Athenaeum.")
     except (OSError, subprocess.SubprocessError) as e:
         return win.statusBar().showMessage(f"Git: {e}")
     box = QDialog(win)
@@ -76,13 +111,16 @@ def show(win):
             except RuntimeError:  # window already closed
                 pass
 
-        in_background(win, lambda: git(top, "push"), done)
+        in_background(win, lambda: push(top), done)
 
     commit_button.clicked.connect(do_commit)
     push_button.clicked.connect(do_push)
     row = QHBoxLayout()
     row.addWidget(commit_button)
     row.addWidget(push_button)
+    tick_all = QPushButton("Tick all (check for passwords first)")
+    tick_all.clicked.connect(lambda: [files.item(i).setCheckState(Qt.Checked) for i in range(files.count())])
+    col.addWidget(tick_all)
     for w in (files, message):
         col.addWidget(w)
     col.addLayout(row)
