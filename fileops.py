@@ -2,9 +2,9 @@
 import os, shutil, struct, sys
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QFile, QMimeData, QObject, QStorageInfo, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QEvent, QFile, QMimeData, QObject, QPoint, QStorageInfo, Qt, QTimer, QUrl
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QInputDialog, QListWidget, QListWidgetItem
+from PySide6.QtWidgets import QApplication, QInputDialog, QListWidget, QListWidgetItem, QPushButton
 
 import backend
 from fx import Busy, Toast
@@ -83,6 +83,8 @@ class Dropper(QObject):
         tree.setAcceptDrops(True)
         tree.viewport().setAcceptDrops(True)
         tree.viewport().installEventFilter(self)
+        self.hover = None  # folder waiting to open while something is dragged over it
+        self.spring = QTimer(self, singleShot=True, interval=800, timeout=self.open_hovered)
 
     def folder_at(self, pos):
         """The folder under the pointer, else the folder being shown."""
@@ -98,13 +100,39 @@ class Dropper(QObject):
                 return Path(path)
         return None
 
+    def watch_hover(self, pos, paths):
+        index = self.tree.indexAt(pos).siblingAtColumn(0)
+        folder = self.folder_at(pos) if index.isValid() else None
+        if folder == self.tree_root() or folder in paths:
+            folder = None
+        if folder != self.hover:
+            self.hover = folder
+            self.spring.start() if folder else self.spring.stop()
+
+    def tree_root(self):
+        return self.folder_at(QPoint(-1, -1))
+
+    def open_hovered(self):
+        folder, model = self.hover, self.tree.model()
+        if folder is None:
+            return
+        if self.tree is self.win.tree:
+            self.win.go(folder)
+        elif hasattr(model, "filePath"):  # side-by-side panes expand in place
+            self.tree.expand(model.index(str(folder)))
+
     def eventFilter(self, obj, e):
+        if e.type() in (QEvent.DragLeave, QEvent.Drop):
+            self.hover = None
+            self.spring.stop()
         if e.type() not in (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop):
             return False
         paths, folder = local_paths(e.mimeData()), self.folder_at(e.position().toPoint())
         if not paths or folder is None:
             e.ignore()
             return True
+        if e.type() != QEvent.Drop:
+            self.watch_hover(e.position().toPoint(), paths)
         keys = e.modifiers()
         if keys & Qt.ControlModifier:
             move = False
@@ -115,7 +143,8 @@ class Dropper(QObject):
         move = move and bool(e.possibleActions() & Qt.MoveAction)
         # dropping something back where it already is must not make a copy by accident
         if all(p.parent == folder for p in paths) and not keys & Qt.ControlModifier or folder in paths:
-            e.ignore()
+            # still accept the entry, or no move events arrive and hovering never works
+            e.accept() if e.type() == QEvent.DragEnter else e.ignore()
             return True
         # CopyAction even for a move: we do the moving, so the other app must not delete anything
         e.setDropAction(Qt.CopyAction)
@@ -123,6 +152,33 @@ class Dropper(QObject):
         if e.type() == QEvent.Drop:
             QTimer.singleShot(0, lambda: self.win.transfer(paths, folder, move))
         return True
+
+
+class BinButton(QPushButton):
+    """Click to open the Recycle Bin; drop files on it to delete them (Ctrl+Z restores)."""
+    def __init__(self, win):
+        super().__init__("\U0001F5D1 Recycle Bin")
+        self.win = win
+        self.setAcceptDrops(True)
+        self.clicked.connect(self.open_bin)
+
+    def open_bin(self):
+        if sys.platform == "win32":
+            os.startfile("shell:RecycleBinFolder")
+        else:
+            self.win.statusBar().showMessage("Opening the bin only works on Windows.")
+
+    def dragEnterEvent(self, e):
+        if local_paths(e.mimeData()):
+            e.setDropAction(Qt.CopyAction)  # we delete it ourselves
+            e.accept()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, e):
+        paths = local_paths(e.mimeData())
+        self.dragEnterEvent(e)
+        QTimer.singleShot(0, lambda: self.win.delete(paths))
 
 
 class FileOps:

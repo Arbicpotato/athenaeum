@@ -15,7 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
-from fileops import FileOps
+from fileops import BinButton, FileOps
 from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
 from backend import CODE, CONFIG, IMAGES, LIMIT, find_links, scan
 from panels import JOBS, suggest_links, MENU_DEFAULT, MenuEditor, MoveDialog, RenamePanel, SearchPanel, SizeProxy, folder_completer, in_background
@@ -735,6 +735,7 @@ class Window(FileOps, QMainWindow):
                          ("F2", lambda: self.rename_one(self.selection())),
                          ("Ctrl+F", self.focus_search),
                          ("Ctrl+K", self.command_menu), ("F11", self.full_screen), ("Alt+Left", self.back),
+                         ("Alt+Right", self.forward), ("Alt+Up", lambda: self.go(self.folder.parent)),
                          ("Ctrl+Tab", lambda: self.nav.setCurrentIndex((self.nav.currentIndex() + 1) % self.nav.count())),
                          *((f"Ctrl+{n + 1}", lambda n=n: self.go_tab(n)) for n in range(5))):
             QShortcut(QKeySequence(keys), self, fn)
@@ -745,12 +746,27 @@ class Window(FileOps, QMainWindow):
 
     def back(self):
         if self.visited and not self.stack.currentIndex():
-            self.go(self.visited.pop())
-            self.visited.pop()  # going back is not a new visit
+            self.step(self.visited, self.ahead)
+
+    def forward(self):
+        if self.ahead and not self.stack.currentIndex():
+            self.step(self.ahead, self.visited)
+
+    def step(self, source, other):
+        """Move through history. Deleted folders are skipped."""
+        while source:
+            target = source.pop()
+            if target.is_dir():
+                other.append(self.folder)
+                self.go(target, remember=False)
+                return
 
     def eventFilter(self, obj, e):
         if e.type() == QEvent.MouseButtonPress and e.button() == Qt.BackButton:
             self.back()
+            return True
+        if e.type() == QEvent.MouseButtonPress and e.button() == Qt.ForwardButton:
+            self.forward()
             return True
         return super().eventFilter(obj, e)
 
@@ -779,6 +795,8 @@ class Window(FileOps, QMainWindow):
             ("Undo last change", "Ctrl+Z", self.undo),
             *self.file_commands(),
             ("Back to previous folder", "Alt+Left", self.back),
+            ("Forward", "Alt+Right", self.forward),
+            ("Up one folder", "Alt+Up", lambda: self.go(self.folder.parent)),
             ("Enter or leave full screen", "F11", self.full_screen),
             ("Close the app", "Alt+F4", self.close),
         ]
@@ -790,13 +808,16 @@ class Window(FileOps, QMainWindow):
         page = QWidget()
         col = QVBoxLayout(page)
         row = QHBoxLayout()
-        up = QPushButton("Up")
-        up.clicked.connect(lambda: self.go(self.folder.parent))
+        self.ahead = []  # folders to return to with Forward
+        back = QPushButton("\u2190 Back", toolTip="Alt+Left")
+        back.clicked.connect(self.back)
+        forward = QPushButton("Forward \u2192", toolTip="Alt+Right")
+        forward.clicked.connect(self.forward)
         self.address = QLineEdit()
         self.address.returnPressed.connect(lambda: self.go(Path(self.address.text())))
         add = QPushButton("Add this folder as project")
         add.clicked.connect(lambda: self.add_project(self.folder))
-        for w in (up, self.address, add):
+        for w in (back, forward, self.address, add):
             row.addWidget(w)
         col.addLayout(row)
         self.finder = SearchPanel(DATA / ".filemap-index.db", self.index_roots, self.show_path, self.file_menu, self.add_index_root)
@@ -841,6 +862,7 @@ class Window(FileOps, QMainWindow):
         self.drives = QListWidget()
         self.drives.itemClicked.connect(lambda i: (self.finder.text.clear(), self.go(i.data(Qt.UserRole))))
         inner.addWidget(self.drives)
+        inner.addWidget(BinButton(self))
         inner.addWidget(QLabel("Projects", objectName="head"))
         self.shortcuts.itemClicked.connect(lambda i: self.add_project(i.data(Qt.UserRole)))
         inner.addWidget(self.shortcuts)
@@ -852,11 +874,12 @@ class Window(FileOps, QMainWindow):
         self.go(Path.home())
         return page
 
-    def go(self, folder):
+    def go(self, folder, remember=True):
         if not folder.is_dir():
             return self.statusBar().showMessage("That folder does not exist.")
-        if getattr(self, "folder", None) not in (None, folder):
+        if remember and getattr(self, "folder", None) not in (None, folder):
             self.visited.append(self.folder)
+            self.ahead = []
         self.folder = folder
         self.address.setText(str(folder))
         self.sizes.reset()
