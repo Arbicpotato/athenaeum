@@ -15,7 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
-from fx import Busy, CommandMenu, Skeleton, Toast, draw_lilies, drawer, squircle
+from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
 from backend import CODE, CONFIG, IMAGES, LIMIT, find_links, scan
 from panels import JOBS, suggest_links, MENU_DEFAULT, MenuEditor, MoveDialog, RenamePanel, SearchPanel, SizeProxy, folder_completer, in_background
 
@@ -368,6 +368,7 @@ class Koi:
     def __init__(self):
         Koi.art = Koi.art or load_koi()
         self.tick, self.ripples, self.lure = 0, [], None
+        self.life = Life()
         # each fish: x, y (fraction of the view), heading, speed
         self.fish = [[random.random(), random.random(), random.uniform(0, 6.3), random.uniform(0.7, 1.3)]
                      for _ in range(3)]
@@ -391,11 +392,14 @@ class Koi:
             crossed = (now < 0.35) != (before < 0.35)  # diving or surfacing
             if crossed or (now < 0.1 and (self.tick + i * 23) % 90 == 0):
                 self.ripples.append((f[0], f[1], self.tick))
+        if self.tick % 45 == 0:  # something touches the surface
+            self.ripples.append((random.random(), random.random(), self.tick))
+        self.life.step(w, h)
         self.ripples = [r for r in self.ripples if self.tick - r[2] < 75]
 
     def region(self, w, h):
         """Only these parts of a view change from one frame to the next."""
-        area = QRegion()
+        area = self.life.region(w, h)
         for x, y, *_ in self.fish:
             area += QRect(int(x * w) - 120, int(y * h) - 120, 240, 240)
         for x, y, _ in self.ripples:
@@ -416,6 +420,7 @@ class Koi:
                     p.setPen(QPen(ring, 1.5))
                     p.drawEllipse(QPointF(x * area.width(), y * area.height()), 8 + age * 1.1, 6 + age * 0.85)
         p.setOpacity(opacity)
+        self.life.draw(p, area.width(), area.height(), dark)
         for i, (x, y, heading, speed) in enumerate(self.fish):
             p.save()
             p.translate(x * area.width(), y * area.height())
