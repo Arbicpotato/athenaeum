@@ -205,10 +205,13 @@ def read_text(f):
 
 def find_mentions(files):
     found = set()
+    names = [(g, n, re.compile(rf"(?<![\w.-]){re.escape(n)}(?![\w-])")) for g, n in
+             ((g, g.name.lower()) for g in files) if len(n) > 4]
     for f in files:
         text = read_text(f).lower()
-        for g in files if text else ():
-            if g != f and len(g.name) > 4 and re.search(rf"(?<![\w.-]){re.escape(g.name.lower())}(?![\w-])", text):
+        for g, name, pattern in names if text else ():
+            # the plain "in" test is far cheaper than the pattern and rules out nearly everything
+            if g != f and name in text and pattern.search(text):
                 found.add((f, g))
     return found
 
@@ -235,15 +238,17 @@ def find_guesses(files, known, per_file=2):
 
     cores = [(f, _core(f.stem)) for f in files]
     cores = [(f, c) for f, c in cores if len(c) > 2 and c not in {"index", "init", "main", "readme", "__init__"}]
+    cores = [(f, c, str(f.parent)) for f, c in cores]  # f.parent is slow to repeat a million times
     for same_folder in (True, False):  # nearest first
-        for i, (a, x) in enumerate(cores):
-            for b, y in cores[i + 1:]:
-                if x == y and (a.parent == b.parent) == same_folder:
+        for i, (a, x, pa) in enumerate(cores):
+            for b, y, pb in cores[i + 1:]:
+                if x == y and (pa == pb) == same_folder:
                     offer(a, b, "same name")
-    for i, (a, x) in enumerate(cores):
-        for b, y in cores[i + 1:]:
-            if a.parent == b.parent and min(len(x), len(y)) > 4 and x.rstrip("0123456789") != y.rstrip("0123456789") \
-                    and difflib.SequenceMatcher(None, x, y).ratio() >= 0.8:
+    for i, (a, x, pa) in enumerate(cores):
+        for b, y, pb in cores[i + 1:]:
+            if pa == pb and min(len(x), len(y)) > 4 and x.rstrip("0123456789") != y.rstrip("0123456789") \
+                    and (m := difflib.SequenceMatcher(None, x, y)).real_quick_ratio() >= 0.8 \
+                    and m.quick_ratio() >= 0.8 and m.ratio() >= 0.8:
                 offer(a, b, "similar name")
     folders = {}
     for f in files:

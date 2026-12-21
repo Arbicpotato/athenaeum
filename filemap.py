@@ -15,6 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
+import gitui
 from extras import Extras, Frame, folder_layout
 from fileops import BinButton, FileOps
 from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
@@ -708,6 +709,9 @@ class Window(Extras, FileOps, QMainWindow):
         drop = QPushButton("Remove from list")
         drop.clicked.connect(self.remove_project)
         col.addWidget(drop)
+        commit = QPushButton("Commit...")
+        commit.clicked.connect(lambda: gitui.show(self))
+        col.addWidget(commit)
         self.folders_head = QLabel("Folders", objectName="head")
         col.addWidget(self.folders_head)
         self.folders = QListWidget()
@@ -803,6 +807,7 @@ class Window(Extras, FileOps, QMainWindow):
             ("Undo last change", "Ctrl+Z", self.undo),
             *self.file_commands(),
             *self.extra_commands(),
+            ("Commit project changes", "", lambda: gitui.show(self)),
             ("Back to previous folder", "Alt+Left", self.back),
             ("Forward", "Alt+Right", self.forward),
             ("Up one folder", "Alt+Up", lambda: self.go(self.folder.parent)),
