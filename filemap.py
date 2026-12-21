@@ -533,7 +533,25 @@ class Pond(QGraphicsView):
                     area += self.mapFromScene(item.sceneBoundingRect()).boundingRect()
         self.viewport().update(area)
 
+    pan = None
+
+    def mouseMoveEvent(self, e):
+        if self.pan is None:
+            return super().mouseMoveEvent(e)
+        move, self.pan = e.position() - self.pan, e.position()
+        for bar, by in ((self.horizontalScrollBar(), move.x()), (self.verticalScrollBar(), move.y())):
+            bar.setValue(bar.value() - round(by))
+
+    def mouseReleaseEvent(self, e):
+        if self.pan is None:
+            return super().mouseReleaseEvent(e)
+        self.pan = None
+
     def mousePressEvent(self, e):
+        empty = self.itemAt(e.position().toPoint()) is None or isinstance(self.itemAt(e.position().toPoint()), Frame)
+        if e.button() == Qt.MiddleButton or (e.button() == Qt.LeftButton and e.modifiers() & Qt.ControlModifier and empty):
+            self.pan = e.position()
+            return
         if self.itemAt(e.position().toPoint()) is None:
             x = e.position().x() / max(self.viewport().width(), 1)
             y = e.position().y() / max(self.viewport().height(), 1)
@@ -589,7 +607,8 @@ class Window(Extras, FileOps, QMainWindow):
         self.scene.selectionChanged.connect(self.show_details)
         self.view = Pond(self.scene)
         self.view.setRenderHint(QPainter.Antialiasing)
-        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.view.setDragMode(QGraphicsView.RubberBandDrag)
+        self.view.setToolTip("Drag to select. Ctrl+drag or middle-drag to move the map.")
         self.view.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
 
         tools = QHBoxLayout(self.view)

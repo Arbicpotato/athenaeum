@@ -3,9 +3,10 @@ import os, shutil, struct, time
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import QAbstractItemView, QDialog, QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout
 
 from backend import human
+from band import Band
 
 
 def read_info(data):
@@ -38,6 +39,15 @@ def restore(info, content, original):
     info.unlink()
 
 
+def destroy(info, content):
+    """Delete a binned item for good."""
+    if os.path.isdir(content) and not os.path.islink(content):
+        shutil.rmtree(content)
+    else:
+        os.remove(content)
+    info.unlink()
+
+
 def show(win):
     box = QDialog(win)
     box.setWindowTitle("Recycle Bin")
@@ -64,8 +74,26 @@ def show(win):
                 win.report(original, e)
         win.files_changed()
 
+    def delete_forever():
+        rows = [r for r in tree.selectedItems() if not r.isHidden()]
+        if not rows or QMessageBox.question(
+                box, "Delete permanently", f"Permanently delete {len(rows)} item(s)? This cannot be undone.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        for row in rows:
+            info, content, original = map(Path, row.data(0, Qt.UserRole))
+            try:
+                destroy(info, content)
+                row.setHidden(True)
+            except OSError as e:
+                win.report(original, e)
+
+    Band(tree)
+    forever = QPushButton("Delete permanently")
+    forever.clicked.connect(delete_forever)
     button = QPushButton("Restore selected")
     button.clicked.connect(put_back)
     col.addWidget(tree)
     col.addWidget(button)
+    col.addWidget(forever)
     box.show()

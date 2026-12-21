@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QListWidget, QListWidg
 
 import backend
 import recycle
+from band import Band
 from fx import Busy, Toast
 from panels import in_background
 
@@ -193,6 +194,8 @@ class FileOps:
                 QShortcut(QKeySequence(keys), view, fn, context=Qt.WidgetWithChildrenShortcut)
         for tree in (self.tree, *(tree for tree, _ in self.panes)):
             Dropper(self, tree)
+            Band(tree)  # installed last, so it sees the mouse first
+        Band(self.finder.results)
         self.drive_timer = QTimer(self, interval=3000, timeout=self.list_drives)
         self.drive_timer.start()
         self.list_drives()
