@@ -1,5 +1,5 @@
 """The file management widgets: indexed search, folder sizes, bulk rename, move box, menu editor."""
-import threading, time
+import json, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -139,18 +139,18 @@ class RenamePanel(QWidget):
 
     def rename(self):
         pairs = self.plan()
-        if pairs and QMessageBox.question(self, "Rename", f"Rename {len(pairs)} files? Imports inside your code "
-                                          "are not updated.") == QMessageBox.Yes:
+        if pairs:  # no confirm box: the window offers Undo afterwards
             self.apply(pairs)
 
 
 class SizeProxy(QSortFilterProxyModel):
     """The file list with real folder sizes, worked out in the background, and sorting by them."""
     ready = Signal(int, str, object)
+    closed = False
 
     def __init__(self, model):
         super().__init__()
-        self.sizes, self.pending, self.generation = {}, {}, 0
+        self.sizes, self.pending, self.generation, self.known = {}, {}, 0, {}
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.setSourceModel(model)
         self.later = QTimer(self, singleShot=True, interval=300, timeout=self.invalidate)
@@ -164,7 +164,7 @@ class SizeProxy(QSortFilterProxyModel):
         self.sizes, self.pending = {}, {}
 
     def request(self, path):
-        if path in self.sizes or path in self.pending:
+        if self.closed or path in self.sizes or path in self.pending:
             return
         run = self.generation
 
@@ -177,9 +177,12 @@ class SizeProxy(QSortFilterProxyModel):
 
     def store(self, run, path, size):
         if run == self.generation:
-            self.sizes[path] = size
+            self.sizes[path] = self.known[path] = size
             self.pending.pop(path, None)
-            if not self.later.isActive():
+            if self.sortColumn() != 1:  # repaint one cell; re-sorting the whole list made it stutter
+                cell = self.mapFromSource(self.sourceModel().index(path, 1))
+                self.dataChanged.emit(cell, cell)
+            elif not self.later.isActive():
                 self.later.start()
 
     def data(self, index, role=Qt.DisplayRole):
@@ -188,7 +191,8 @@ class SizeProxy(QSortFilterProxyModel):
             if self.sourceModel().isDir(source):
                 path = self.sourceModel().filePath(source)
                 self.request(path)
-                return backend.human(self.sizes[path]) if path in self.sizes else "counting..."
+                size = self.sizes.get(path, self.known.get(path))
+                return "counting..." if size is None else backend.human(size)
         return super().data(index, role)
 
     def size_of(self, source):
@@ -211,6 +215,7 @@ class SizeProxy(QSortFilterProxyModel):
         return str(model.data(left)).casefold() < str(model.data(right)).casefold()
 
     def close(self):
+        self.closed = True
         self.reset()
         self.pool.shutdown(wait=False, cancel_futures=True)
 
@@ -221,6 +226,42 @@ class Row(QTreeWidgetItem):
         key = Qt.UserRole + 1
         a, b = self.data(column, key), other.data(column, key)
         return a < b if a is not None and b is not None else self.text(column).casefold() < other.text(column).casefold()
+
+
+JOBS = set()  # helper processes still running, ended when the window closes
+
+
+def apart(code, payload):
+    """Run code in a separate Python process: heavy work there cannot stall the animation."""
+    start = "import json,sys; sys.path.insert(0,sys.argv[1]); import backend; data=json.load(sys.stdin); "
+    job = subprocess.Popen([sys.executable, "-c", start + code, str(Path(backend.__file__).parent)],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    JOBS.add(job)
+    try:
+        out, err = job.communicate(json.dumps(payload).encode())
+    finally:
+        JOBS.discard(job)
+    if job.returncode:
+        lines = err.decode(errors="replace").strip().splitlines()
+        raise OSError(lines[-1].removeprefix("OSError: ") if lines else "The background job stopped.")
+    return json.loads(out)
+
+
+def build_index(database, roots, stop):
+    if getattr(sys, "frozen", False):  # a packaged .exe has no python to start
+        return backend.Index(database).build(roots, stop.is_set)
+    return apart("print(backend.Index(data[0]).build(data[1]))", [str(database), [str(r) for r in roots]])
+
+
+def suggest_links(files, known):
+    if getattr(sys, "frozen", False):
+        return backend.ai_suggest(files, known)
+    found = apart("from pathlib import Path; "
+                  "r=backend.ai_suggest([Path(f) for f in data[0]], {(Path(a),Path(b)) for a,b in data[1]}); "
+                  "print(json.dumps([[str(a),str(b),w] for (a,b),w in r.items()]))",
+                  [[str(f) for f in files], [[str(a), str(b)] for a, b in known]])
+    return {(Path(a), Path(b)): why for a, b, why in found}
 
 
 class SearchPanel(QWidget):
@@ -303,7 +344,7 @@ class SearchPanel(QWidget):
         self.busy = True
         self.note.setText("Indexing...")
         roots = self.roots()
-        in_background(self, lambda: backend.Index(self.database).build(roots, self.stop.is_set), self.indexed)
+        in_background(self, lambda: build_index(self.database, roots, self.stop), self.indexed)
 
     def indexed(self, result):
         self.busy = False
