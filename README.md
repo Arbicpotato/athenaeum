@@ -1,6 +1,8 @@
 # Athenaeum
 
-A file manager with a project map.
+**See how your project's files connect.** A file manager for developers on Windows, with a visual project map.
+
+![Athenaeum project map](demo.gif)
 
 ## Download (Windows)
 
@@ -13,17 +15,21 @@ The app is not code-signed, so Windows may show "Windows protected your PC". If 
 ## Features
 
 - See your projects as a visual map
+- See which files changed, and which files use them (**Ctrl+Shift+G**)
+- Commit and push with Git, with a warning for possible passwords and keys
+- A red **!** on map files that may contain a secret
 - Group hand-picked files into collections
 - Search, rename and move files
 - Keep notes with your projects
-- Optional AI suggestions that run locally through Ollama
+- Optional local AI through Ollama: suggest links, explain a file, draft commit messages
 
-## Optional: AI suggestions
+## Optional: local AI
 
 Install [Ollama](https://ollama.com), then run:
 
 ```
-ollama pull nomic-embed-text
+ollama pull nomic-embed-text   # suggest links
+ollama pull llama3.2           # explain a file, commit messages
 ```
 
 ## Run from source
@@ -47,7 +53,7 @@ python filemap.py --selftest
 
 ```
 pip install pyinstaller PySide6
-python -m PyInstaller --onefile --windowed --name Athenaeum filemap.py
+python -m PyInstaller --onefile --windowed --name Athenaeum --icon app.ico filemap.py
 ```
 
 The result is `dist/Athenaeum.exe`.
