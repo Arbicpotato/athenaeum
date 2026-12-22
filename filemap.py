@@ -15,7 +15,9 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
+import devtools
 import gitui
+from cards import CardDeck
 from extras import Extras, Frame, folder_layout
 from fileops import BinButton, FileOps
 from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
@@ -601,6 +603,9 @@ class Window(Extras, FileOps, QMainWindow):
         QShortcut(QKeySequence("Ctrl+P"), self, self.search.setFocus)
         search_action = bar.addWidget(self.search)
         self.project_only = [nav_action, search_action]
+        cloner = QPushButton("Clone...")
+        cloner.clicked.connect(lambda: gitui.ask_clone(self))
+        bar.addWidget(cloner)
         self.night = QPushButton("Dark theme", checkable=True, checked=self.dark)
         self.night.toggled.connect(self.set_theme)
         bar.addWidget(self.night)
@@ -673,7 +678,18 @@ class Window(Extras, FileOps, QMainWindow):
         self.overview.itemDoubleClicked.connect(self.open_row)
         self.overview.setContextMenuPolicy(Qt.CustomContextMenu)
         self.overview.customContextMenuRequested.connect(self.overview_menu)
-        self.tabs.addTab(self.overview, "Projects")
+        self.deck = CardDeck(self)
+        self.project_views = QStackedWidget()
+        self.project_views.addWidget(self.deck)
+        self.project_views.addWidget(self.overview)  # the list keeps files, statuses and notes
+        switch = QPushButton("List view", checkable=True)
+        switch.toggled.connect(lambda on: (self.project_views.setCurrentIndex(int(on)),
+                                           switch.setText("Card view" if on else "List view")))
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.addWidget(switch, 0, Qt.AlignRight)
+        column.addWidget(self.project_views)
+        self.tabs.addTab(page, "Projects")
         self.tabs.addTab(side, "Side-by-Side")
         self.renamer = RenamePanel(lambda: list(self.boxes), self.apply_names, self.undo, self.rel)
         self.tabs.addTab(self.renamer, "Bulk Rename")
@@ -836,6 +852,10 @@ class Window(Extras, FileOps, QMainWindow):
             *self.file_commands(),
             *self.extra_commands(),
             ("Commit project changes", "", lambda: gitui.show(self)),
+            ("Clone from GitHub", "", lambda: gitui.ask_clone(self)),
+            ("Open terminal here", "", lambda: self.in_folder(devtools.terminal)),
+            ("Open in VS Code", "", lambda: self.in_folder(devtools.vscode)),
+            ("Clean up build folders", "", lambda: self.in_folder(devtools.clean_up)),
             ("Back to previous folder", "Alt+Left", self.back),
             ("Forward", "Alt+Right", self.forward),
             ("Up one folder", "Alt+Up", lambda: self.go(self.folder.parent)),
@@ -990,7 +1010,7 @@ class Window(Extras, FileOps, QMainWindow):
         for tree, _ in self.panes:
             if tree.hasFocus():
                 return self.tree_paths(tree)
-        if self.tabs.currentWidget() is self.overview:
+        if self.overview.isVisible():
             item = self.overview.currentItem()
             data = item.data(0, Qt.UserRole) if item else None
             return [data[1]] if data and data[1] else []
@@ -1037,6 +1057,9 @@ class Window(Extras, FileOps, QMainWindow):
         else:
             return
         self.add_file_actions(menu, paths)
+        folder = (paths[0] if paths[0].is_dir() else paths[0].parent) if paths else self.current_folder()
+        menu.addAction("Open terminal here", lambda: devtools.terminal(self, folder))
+        menu.addAction("Open in VS Code", lambda: devtools.vscode(self, folder))
         menu.exec(pos)
 
     def missing_menu(self, path, pos):
@@ -1188,6 +1211,13 @@ class Window(Extras, FileOps, QMainWindow):
             text = "Open in:\n" + "\n".join(f"{name}  (process {pid})" for name, pid in holders)
         QMessageBox.information(self, path.name, text)
 
+    def in_folder(self, action):
+        """Run a folder action on the open project, or on the folder being browsed."""
+        folder = self.key if self.stack.currentIndex() else self.current_folder()
+        if not (folder and os.path.isdir(folder)):
+            return self.statusBar().showMessage("Open a folder first.")
+        action(self, folder)
+
     def add_project(self, folder):
         self.mode.setChecked(True)
         self.open_project(str(folder))
@@ -1303,11 +1333,13 @@ class Window(Extras, FileOps, QMainWindow):
         self.saved[key]["project_status"] = value
         self.write()
         self.list_projects(overview=False)
+        self.deck.stage.update()
 
     def fill_overview(self):
         open_keys = {self.overview.topLevelItem(i).data(0, Qt.UserRole)[0]
                      for i in range(self.overview.topLevelItemCount()) if self.overview.topLevelItem(i).isExpanded()}
         self.overview.clear()
+        self.deck.load()
         for key, d in self.saved.items():
             top = QTreeWidgetItem([project_name(key)])
             top.setData(0, Qt.UserRole, (key, None))
@@ -1360,6 +1392,9 @@ class Window(Extras, FileOps, QMainWindow):
         menu = QMenu(self)
         menu.addAction("Open map", lambda: self.open_row(item, 0))
         menu.addAction("Remove project", lambda: self.remove_project(key))
+        if os.path.isdir(key):
+            menu.addAction("Open terminal here", lambda: devtools.terminal(self, key))
+            menu.addAction("Open in VS Code", lambda: devtools.vscode(self, key))
         menu.exec(where)
 
     def list_projects(self, overview=True):

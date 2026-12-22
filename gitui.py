@@ -3,16 +3,16 @@ import os, re, subprocess
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QVBoxLayout)
 
 from panels import in_background
 
 
-def git(folder, *args):
+def git(folder, *args, timeout=120):
     """Run Git and return its output. Raises OSError with Git's own message on failure."""
     done = subprocess.run(["git", "--literal-pathspecs", "-C", str(folder), *args], capture_output=True,
-                          timeout=120, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                          timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if done.returncode:
         raise OSError((done.stderr or done.stdout).decode("utf-8", "replace").strip())
@@ -81,6 +81,52 @@ def commit(top, files, message):
     git(top, "commit", "-m", message, "--", *files)  # only the ticked files, even if others were staged
 
 
+def pull(top):
+    """Bring in GitHub's changes. A clash is undone, so files are never left half merged."""
+    try:
+        git(top, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    except OSError:
+        pass
+    else:
+        raise OSError("A merge is already in progress. Finish or cancel it first.")
+    try:
+        return git(top, "pull", "--no-rebase", "--no-edit")
+    except OSError as e:
+        try:
+            git(top, "merge", "--abort")
+        except OSError:
+            raise e  # nothing was merged, so Git's message says why
+        raise OSError(f"Your changes clash with GitHub's, so the pull was undone.\n\n{e}")
+
+
+def clone(url, parent):
+    """Download a repository into a new folder inside parent and return that folder."""
+    name = re.split(r"[/:\\]", url.rstrip("/\\"))[-1].removesuffix(".git")
+    if not name.strip("."):
+        raise OSError("That does not look like a repository address.")
+    git(parent, "clone", "--", url, name, timeout=1800)
+    return Path(parent) / name
+
+
+def ask_clone(win):
+    url, ok = QInputDialog.getText(win, "Clone from GitHub", "Repository address")
+    url = url.strip()
+    if not (ok and url):
+        return
+    parent = QFileDialog.getExistingDirectory(win, "Where should it go?", str(Path.home()))
+    if not parent:
+        return
+    win.statusBar().showMessage("Cloning...")
+
+    def done(result):
+        if isinstance(result, Exception):
+            return QMessageBox.warning(win, "Clone failed", str(result))
+        win.statusBar().showMessage(f"Cloned to {result}")
+        win.add_project(result)
+
+    in_background(win, lambda: clone(url, parent), done)
+
+
 def show(win):
     if not (win.key and os.path.isdir(win.key)):
         return win.statusBar().showMessage("Open a project folder first.")
@@ -146,15 +192,37 @@ def show(win):
 
         in_background(win, lambda: push(top), done)
 
+    pull_button = QPushButton("Pull")
+
+    def do_pull():
+        pull_button.setEnabled(False)
+        win.statusBar().showMessage("Pulling...")
+
+        def done(result):
+            if isinstance(result, Exception):
+                QMessageBox.warning(win, "Pull failed", str(result))
+            else:
+                win.statusBar().showMessage("Pulled the latest changes.")
+            try:
+                pull_button.setEnabled(True)
+            except RuntimeError:  # window already closed
+                pass
+
+        in_background(win, lambda: pull(top), done)
+
+    pull_button.clicked.connect(do_pull)
     commit_button.clicked.connect(do_commit)
     push_button.clicked.connect(do_push)
     row = QHBoxLayout()
+    row.addWidget(pull_button)
     row.addWidget(commit_button)
     row.addWidget(push_button)
     tick_all = QPushButton("Tick all (check for passwords first)")
     tick_all.clicked.connect(lambda: [files.item(i).setCheckState(Qt.Checked) for i in range(files.count())])
     col.addWidget(tick_all)
-    for w in (files, message):
+    for w in (files, QLabel("Commit name (type your own)"), message):
         col.addWidget(w)
     col.addLayout(row)
     box.show()
+    message.setFocus()
+    message.selectAll()  # typing replaces the suggested name
