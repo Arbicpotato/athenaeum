@@ -22,7 +22,7 @@ from extras import Extras, Frame, folder_layout
 from fileops import BinButton, FileOps
 from fx import Busy, CommandMenu, Life, Skeleton, Toast, draw_lilies, drawer, squircle
 from backend import CODE, CONFIG, IMAGES, LIMIT, find_links, scan
-from panels import JOBS, suggest_links, MENU_DEFAULT, MenuEditor, MoveDialog, RenamePanel, SearchPanel, SizeProxy, folder_completer, in_background
+from panels import JOBS, suggest_links, MENU_DEFAULT, MenuEditor, MoveDialog, RenamePanel, SearchPanel, SizeProxy, build_index, folder_completer, in_background
 
 DATA = Path(os.environ.get("FILEMAP_HOME", Path.home()))
 VIRTUAL = "collection:"  # a project made of hand-picked files, with no folder of its own
@@ -606,6 +606,10 @@ class Window(Extras, FileOps, QMainWindow):
         cloner = QPushButton("Clone...")
         cloner.clicked.connect(lambda: gitui.ask_clone(self))
         bar.addWidget(cloner)
+        again = QPushButton("Refresh", toolTip="Show new and moved files (F5)")
+        again.clicked.connect(self.refresh_now)
+        bar.addWidget(again)
+        QShortcut(QKeySequence("F5"), self, self.refresh_now)
         self.night = QPushButton("Dark theme", checkable=True, checked=self.dark)
         self.night.toggled.connect(self.set_theme)
         bar.addWidget(self.night)
@@ -853,6 +857,7 @@ class Window(Extras, FileOps, QMainWindow):
             *self.extra_commands(),
             ("Commit project changes", "", lambda: gitui.show(self)),
             ("Clone from GitHub", "", lambda: gitui.ask_clone(self)),
+            ("Refresh", "F5", self.refresh_now),
             ("Open terminal here", "", lambda: self.in_folder(devtools.terminal)),
             ("Open in VS Code", "", lambda: self.in_folder(devtools.vscode)),
             ("Clean up build folders", "", lambda: self.in_folder(devtools.clean_up)),
@@ -1210,6 +1215,26 @@ class Window(Extras, FileOps, QMainWindow):
         else:
             text = "Open in:\n" + "\n".join(f"{name}  (process {pid})" for name, pid in holders)
         QMessageBox.information(self, path.name, text)
+
+    def refresh_now(self):
+        """Re-read what is on screen, and re-index only the open folder, which is far quicker than everything."""
+        in_project = bool(self.stack.currentIndex())
+        folder = self.key if in_project else self.current_folder()
+        if in_project:
+            self.files_changed()
+            self.list_projects()
+            self.deck.info.clear()
+            self.deck.stage.update()
+        if not (folder and os.path.isdir(folder)) or Path(folder) in (Path.home(), *Path.home().parents):
+            return self.finder.reindex()
+        self.statusBar().showMessage("Refreshing...")
+
+        def done(result):
+            failed = isinstance(result, Exception)
+            self.statusBar().showMessage(f"Refresh failed: {result}" if failed else "Refreshed.")
+            self.finder.run()
+
+        in_background(self, lambda: build_index(self.finder.database, [Path(folder)], self.finder.stop), done)
 
     def in_folder(self, action):
         """Run a folder action on the open project, or on the folder being browsed."""
