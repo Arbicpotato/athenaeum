@@ -3,8 +3,8 @@ import os, time
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation
+from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget
 
 import devtools, gitui
@@ -32,12 +32,6 @@ def load(path, side):
     return None if image.isNull() else image
 
 
-def blur(image):
-    """Shrink far down, then grow again: cheap and soft."""
-    return image.scaledToWidth(32, Qt.SmoothTransformation).scaledToWidth(160, Qt.SmoothTransformation) \
-                .scaledToWidth(640, Qt.SmoothTransformation)
-
-
 def pictures(found):
     """(logo, background) images picked from a project's picture files."""
     def weight(f):
@@ -54,7 +48,7 @@ def pictures(found):
     logo = next(filter(None, (load(f, 128) for f in logos[:5])), None)
     scene = load(max(scenes, key=weight), 640) if scenes else None
     scene = scene or logo
-    return logo, blur(scene) if scene else None
+    return logo, scene.scaledToWidth(96, Qt.SmoothTransformation) if scene else None  # few pixels: blocky backdrop
 
 
 def facts(folder):
@@ -91,6 +85,39 @@ def facts(folder):
     logo, back = pictures(images)
     return {"logo": logo, "back": back, "about": about, "git": git, "language": kinds.most_common(1)[0][0] if kinds else "No code found",
             "changed": time.strftime("Last changed %d %b %Y", time.localtime(newest)) if newest else ""}
+
+
+PIXEL = 6  # size of one "pixel" of card art, to match the pond
+
+
+def steps(r, s=PIXEL):
+    """A rectangle whose corners are cut in two pixel steps."""
+    l, t, rt, b = r.left(), r.top(), r.right(), r.bottom()
+    return QPolygonF([QPointF(x, y) for x, y in (
+        (l + 2 * s, t), (rt - 2 * s, t), (rt - 2 * s, t + s), (rt - s, t + s), (rt - s, t + 2 * s), (rt, t + 2 * s),
+        (rt, b - 2 * s), (rt - s, b - 2 * s), (rt - s, b - s), (rt - 2 * s, b - s), (rt - 2 * s, b),
+        (l + 2 * s, b), (l + 2 * s, b - s), (l + s, b - s), (l + s, b - 2 * s), (l, b - 2 * s),
+        (l, t + 2 * s), (l + s, t + 2 * s), (l + s, t + s), (l + 2 * s, t + s))])
+
+
+def block(p, r, fill, s=PIXEL):
+    p.setPen(Qt.NoPen)
+    p.setBrush(fill)
+    p.drawPolygon(steps(r, s))
+
+
+def pixel_text(p, r, words, color, size=10, scale=2, align=Qt.AlignLeft):
+    """Draw small without smoothing, then enlarge, so the letters come out as blocks."""
+    small = QImage(max(1, int(r.width() / scale)), max(1, int(r.height() / scale)), QImage.Format_ARGB32_Premultiplied)
+    small.fill(Qt.transparent)
+    q = QPainter(small)
+    font = QFont("Segoe UI", size, QFont.Bold)
+    font.setStyleStrategy(QFont.NoAntialias)
+    q.setFont(font)
+    q.setPen(color)
+    q.drawText(small.rect(), align | Qt.AlignVCenter, q.fontMetrics().elidedText(words, Qt.ElideRight, small.width()))
+    q.end()
+    p.drawImage(QRectF(r.left(), r.top(), small.width() * scale, small.height() * scale), small)
 
 
 class Stage(QWidget):
@@ -131,8 +158,7 @@ class Stage(QWidget):
         return QRectF(x - w * k / 2, self.height() / 2 - h * k / 2, w * k, h * k)
 
     def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+        p = QPainter(self)  # no smoothing anywhere: hard pixel edges
         c, keys = self.deck.win.colors, self.deck.keys
         if not keys:
             p.setPen(QColor(c["text"]))
@@ -144,27 +170,25 @@ class Stage(QWidget):
     def card(self, p, r, key, c):
         name, path, info, status = self.deck.describe(key)
         info, ink, solid = info if info is not None else {"about": "Reading..."}, QColor(c["text"]), p.opacity()
-        shape = QPainterPath()
-        shape.addRoundedRect(r, 22, 22)
+        chosen = key == self.deck.key()
+        r = QRectF(r.toRect())  # whole pixels keep the steps crisp
+        block(p, r.translated(8, 8), QColor(0, 0, 0, 55))
+        block(p, r, QColor("#2f7f79" if chosen else "#7fa9a5"))  # the border is what shows round the inside
+        face = r.adjusted(4, 4, -4, -4)
+        back = info.get("back") or self.deck.win.view.picture  # no picture in the project: use the pond
+        small = QSize(max(1, int(face.width() / PIXEL)), max(1, int(face.height() / PIXEL)))
+        tiny = back.copy(self.crop(back.size(), face).toRect()).scaled(small, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         p.save()
+        shape = QPainterPath()
+        shape.addPolygon(steps(face))
         p.setClipPath(shape)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        p.fillRect(r, QColor(c["panel"]))
-        back = info.get("back") or self.deck.win.blurred  # no picture in the project: use the blurred pond
-        if isinstance(back, QImage):
-            p.drawImage(r, back, self.crop(back.size(), r))
-        else:
-            p.drawPixmap(r, back, self.crop(back.size(), r))
-        veil = QLinearGradient(r.topLeft(), r.bottomLeft())
-        for at, alpha in ((0, 150), (1, 232)):  # keeps text readable over any picture
-            color = QColor(c["panel"])
-            color.setAlpha(alpha)
-            veil.setColorAt(at, color)
-        p.fillRect(r, veil)
+        (p.drawImage if isinstance(tiny, QImage) else p.drawPixmap)(face, tiny, QRectF(tiny.rect()))
+        veil = QColor(c["panel"])
+        for i, alpha in enumerate((110, 150, 185, 210)):  # a stepped fade keeps the text readable
+            veil.setAlpha(alpha)
+            top = int(face.top() + i * face.height() / 4)
+            p.fillRect(QRectF(face.left(), top, face.width(), int(face.top() + (i + 1) * face.height() / 4) - top), veil)
         p.restore()
-        p.setPen(QPen(QColor("#3fa7a0" if key == self.deck.key() else c["edge"]), 1.5))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(shape)
 
         def text(rect, words, size, bold=False, fade=1.0, elide=Qt.ElideRight, color=ink, align=Qt.AlignLeft):
             p.setFont(QFont("Segoe UI", size, QFont.Bold if bold else QFont.Normal))
@@ -174,26 +198,18 @@ class Stage(QWidget):
             p.setOpacity(solid)
 
         inner = r.adjusted(28, 26, -28, -22)
-        tile = QRectF(inner.left(), inner.top(), 64, 64)
+        tile = QRectF(inner.left(), inner.top(), 66, 66)
         logo = info.get("logo")
+        block(p, tile, QColor("#2f7f79"), 4)
+        block(p, tile.adjusted(3, 3, -3, -3), QColor("white" if logo else "#3fa7a0"), 4)
         if logo:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 225))
-            p.drawRoundedRect(tile, 16, 16)
-            size = logo.size().scaled(48, 48, Qt.KeepAspectRatio)
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(QRectF(tile.center().x() - size.width() / 2, tile.center().y() - size.height() / 2,
-                               size.width(), size.height()), logo)
-        else:  # no logo: the first letter on the app's gradient
-            shade = QLinearGradient(tile.topLeft(), tile.bottomRight())
-            shade.setColorAt(0, QColor("#3fa7a0"))
-            shade.setColorAt(1, QColor("#4b8fc4"))
-            p.setPen(Qt.NoPen)
-            p.setBrush(shade)
-            p.drawRoundedRect(tile, 16, 16)
-            text(tile, name[:1].upper(), 24, True, color=QColor("white"), align=Qt.AlignHCenter)
+            art = logo.scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            w, h = art.width() * 2, art.height() * 2
+            p.drawImage(QRectF(int(tile.center().x() - w / 2), int(tile.center().y() - h / 2), w, h), art)
+        else:  # no logo: the first letter
+            pixel_text(p, tile, name[:1].upper(), QColor("white"), 14, 3, Qt.AlignHCenter)
         left = tile.right() + 16
-        text(QRectF(left, tile.top(), inner.right() - left, 40), name, 20, True)
+        pixel_text(p, QRectF(left, tile.top(), inner.right() - left, 40), name, ink, 13, 2)
         text(QRectF(left, tile.top() + 40, inner.right() - left, 24), path, 9, fade=0.7, elide=Qt.ElideMiddle)
 
         def chips(y, items):
@@ -203,13 +219,11 @@ class Stage(QWidget):
                 width = p.fontMetrics().horizontalAdvance(words) + 26
                 if x + width > inner.right():
                     break
-                p.setPen(Qt.NoPen)
-                p.setBrush(fill)
-                p.drawRoundedRect(QRectF(x, y, width, 28), 14, 14)
+                block(p, QRectF(x, y, width, 28), fill, 3)
                 text(QRectF(x, y, width, 28), words, 10, color=ink, align=Qt.AlignHCenter)
                 x += width + 8
 
-        teal = QColor(63, 167, 160, 65)
+        teal = QColor(63, 167, 160, 90)
         y = tile.bottom() + 20
         if info.get("about"):
             text(QRectF(inner.left(), y, inner.width(), 26), info["about"], 12, fade=0.9)
@@ -281,6 +295,10 @@ class CardDeck(QWidget):
                 self.needs_folder.append(button)
         row.addStretch()
         col.addLayout(row)
+        self.setStyleSheet("QPushButton, QLineEdit { border-radius:0; border:2px solid #7fa9a5; }"
+                           "QPushButton { border-bottom-width:5px; }"
+                           "QPushButton:hover { border-color:#3fa7a0; }"
+                           "QPushButton:pressed { border-bottom-width:2px; padding-top:10px; }")
 
     def key(self):
         return self.keys[self.stage.index] if self.keys else None
