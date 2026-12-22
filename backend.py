@@ -7,7 +7,9 @@ CODE = set(".py .js .jsx .ts .tsx .html .css .scss .md .java .kt .cs .c .h .cpp 
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp"}
 CONFIG = {".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg"}
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
-INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin", "system volume information"}
+INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin", "system volume information",
+              # caches and app data: hundreds of thousands of files nobody searches for by name
+              "appdata", ".cache", ".gradle", ".npm", ".nuget", ".cargo", ".rustup", "site-packages"}
 LIMIT = 1000  # shortcut: the map is built on the UI thread; collapse folders if this gets slow
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -392,6 +394,12 @@ class Index:
                 self.db.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?)", rows)
             rows.clear()
 
+        under = [_like(str(r).rstrip("/\\") + os.sep) + "%" for r in roots]
+        old = {}  # what is already saved, so only new and changed entries are written
+        for pattern in under:
+            for path, size, mtime in self.db.execute(
+                    "SELECT path, size, mtime FROM files WHERE path LIKE ? ESCAPE '!'", (pattern,)):
+                old[path] = (size, mtime)
         stack = [str(r) for r in roots]
         while stack:
             if stop():
@@ -409,18 +417,18 @@ class Index:
                             if e.name.lower() in INDEX_SKIP:
                                 continue
                             stack.append(e.path)
-                        rows.append((e.path, e.name.casefold(), os.path.splitext(e.name)[1].lower(),
-                                     0 if folder else info.st_size, info.st_mtime, int(folder), run))
+                        size = 0 if folder else info.st_size
+                        if old.pop(e.path, None) != (size, info.st_mtime):
+                            rows.append((e.path, e.name.casefold(), os.path.splitext(e.name)[1].lower(),
+                                         size, info.st_mtime, int(folder), run))
                         total += 1
             except OSError:
                 continue
             if len(rows) >= 2000:
                 flush()
         flush()
-        with self.db:  # drop what has disappeared under the folders just walked
-            for r in roots:
-                self.db.execute("DELETE FROM files WHERE seen < ? AND path LIKE ? ESCAPE '!'",
-                                (run, _like(str(r).rstrip("/\\") + os.sep) + "%"))
+        with self.db:  # whatever was saved but not found again has been moved or deleted
+            self.db.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in old])
         return total
 
     def search(self, text="", kind="", min_size=0, days=0, limit=500):
