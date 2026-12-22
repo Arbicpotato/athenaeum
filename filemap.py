@@ -15,6 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
+import ai
 import devtools
 import gitui
 import history
@@ -615,7 +616,25 @@ class Pond(QGraphicsView):
         super().mousePressEvent(e)
 
     def wheelEvent(self, e):
-        k = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+        """Glide to the new zoom. Notches that arrive mid-glide add to what is left."""
+        glide = getattr(self, "glide", None)
+        if not glide:
+            glide = self.glide = QVariantAnimation(self, duration=180)
+            glide.setEasingCurve(QEasingCurve.OutCubic)
+            glide.valueChanged.connect(self.zoom_step)
+            self.goal = self.gone = 0.0
+        left = self.goal - self.gone if glide.state() == QVariantAnimation.Running else 0.0
+        glide.stop()
+        self.goal, self.gone = left + e.angleDelta().y() / 120, 0.0
+        glide.setStartValue(0.0)
+        glide.setEndValue(float(self.goal))
+        glide.start()
+
+    def zoom_step(self, value):
+        if self.glide.state() != QVariantAnimation.Running:
+            return
+        k = 1.15 ** (value - self.gone)
+        self.gone = value
         self.scale(k, k)
         self.window().roam()
 
@@ -1105,6 +1124,8 @@ class Window(Extras, FileOps, QMainWindow):
         if any(str(p) in extra for p in paths):
             menu.addAction("Remove from this project", lambda: self.remove_from_project(self.key, paths))
         menu.addSeparator()
+        if len(paths) == 1 and paths[0].is_file():
+            menu.addAction("Explain this file", lambda: ai.explain(self, paths[0]))
         menu.addAction("Customise menu...", self.customise_menu)
         return menu
 

@@ -260,9 +260,9 @@ def test_window(tmp_path, monkeypatch):
     names = lambda: [a.text().split("\t")[0] for a in win.build_menu([project / "util.py"]).actions() if a.text()]
     win.stack.setCurrentIndex(0)
     assert names() == ["Open", "Add to project", "Move to...", "Rename...", "Who is locking this?",
-                       "Customise menu..."]
+                       "Explain this file", "Customise menu..."]
     win.prefs["menu"] = ["Copy path"]
-    assert names() == ["Copy path", "Customise menu..."]
+    assert names() == ["Copy path", "Explain this file", "Customise menu..."]
 
     # numbering from the Bulk Rename tab, then undo
     win.open_project(str(project))

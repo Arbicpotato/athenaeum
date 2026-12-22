@@ -7,6 +7,8 @@ from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
                                QPushButton, QSplitter, QVBoxLayout)
 
+import ai
+
 from panels import in_background
 
 
@@ -379,6 +381,29 @@ def show(win):
     for w in (QLabel("Commit name (type your own)"), message):
         col.addWidget(w)
     col.addLayout(row)
+    suggest = QPushButton("Suggest message (local AI)", autoDefault=False)
+
+    def do_suggest():
+        rows = [files.item(i) for i in range(files.count())]
+        chosen = [(r.data(Qt.UserRole + 1), r.data(Qt.UserRole)) for r in rows if r.checkState() == Qt.Checked]
+        if not chosen:
+            return win.statusBar().showMessage("Tick at least one file first.")
+        suggest.setEnabled(False)
+
+        def work():
+            text = "\n".join(f"{path}\n{diff(top, status, path)}" for status, path in chosen)
+            return ai.ask("Write a one-line git commit message for this diff. Reply with the line only.\n\n" + text[:6000])
+
+        def done(result):
+            suggest.setEnabled(True)
+            if isinstance(result, Exception) or not result:
+                return win.statusBar().showMessage(str(result))
+            message.setText(result.splitlines()[0].strip('"'))
+
+        in_background(box, work, done)
+
+    suggest.clicked.connect(do_suggest)
+    col.addWidget(suggest)
     box.show()
     message.setFocus()
     message.selectAll()  # typing replaces the suggested name

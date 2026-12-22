@@ -1,0 +1,38 @@
+# Save as .github/workflows/release.yml. Push a tag such as v2.6 to build and release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - run: python filemap.py --selftest
+      - run: python -m pytest test_filemap.py
+      - run: python -m PyInstaller --onefile --windowed --name Athenaeum --icon app.ico filemap.py
+      - name: Publish with checksum
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum Athenaeum.exe > Athenaeum.exe.sha256
+          files="Athenaeum.exe Athenaeum.exe.sha256"
+          # the release may already exist if it was made on the GitHub website
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files --verify-tag --generate-notes
+          fi

@@ -2,9 +2,11 @@
 import hashlib, os, subprocess
 from pathlib import Path
 
+import gitui
+
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import (QDialog, QFileDialog, QGraphicsRectItem, QGraphicsSimpleTextItem, QInputDialog, QLabel, QPlainTextEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QGraphicsRectItem, QGraphicsSimpleTextItem, QInputDialog, QLabel, QPlainTextEdit,
                                QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from backend import human
@@ -149,7 +151,22 @@ class Workspaces:
 class Extras(Workspaces):
     """Mixed into the main window."""
 
+    only_changes = False
+
+    def toggle_changes(self):
+        """Fade everything except changed files and the files that use them directly."""
+        self.only_changes = not self.only_changes
+        self.statusBar().showMessage("Changed files view on" if self.only_changes else "Changed files view off")
+        self.mark_git()
+
+    def smooth_scrolling(self):
+        for view in self.findChildren(QAbstractItemView):
+            view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+            view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+
     def setup_extras(self):
+        QShortcut(QKeySequence("Ctrl+Shift+G"), self, self.toggle_changes)
+        QTimer.singleShot(0, self, self.smooth_scrolling)
         for view in (self.tree, self.finder.results, self.view, *(t for t, _ in self.panes)):
             QShortcut(QKeySequence("Space"), view, self.preview, context=Qt.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence("Ctrl+Shift+F"), self, self.search_inside)
@@ -157,7 +174,8 @@ class Extras(Workspaces):
         QTimer(self, interval=10000, timeout=self.mark_git).start()
 
     def extra_commands(self):
-        return [("Search inside files", "Ctrl+Shift+F", self.search_inside),
+        return [("Show changed files and their users", "Ctrl+Shift+G", self.toggle_changes),
+                ("Search inside files", "Ctrl+Shift+F", self.search_inside),
                 ("Find duplicate files", "Ctrl+Shift+D", self.find_duplicates),
                 ("Preview selected file", "Space", self.preview),
                 ("Disk space map", "", self.space_map),
@@ -246,10 +264,48 @@ class Extras(Workspaces):
 
         in_background(self, work, done)
 
+    def mark_secrets(self):
+        """A red ! on files the commit screen's leak check would warn about."""
+        boxes, root = dict(self.boxes), self.root
+        seen = self.__dict__.setdefault("scanned", {})
+
+        def work():
+            risky = set()
+            for f in boxes:
+                try:
+                    info = f.stat()
+                    if seen.get(f, (None,))[0] != info.st_mtime:
+                        text = f.read_text("utf-8", "ignore") if info.st_size <= 500_000 else ""
+                        seen[f] = info.st_mtime, bool(gitui.SECRET_FILE.search(f.as_posix())
+                                                      or any(p.search(text) for _, p in gitui.SECRETS))
+                    if seen[f][1]:
+                        risky.add(f)
+                except OSError:
+                    continue
+            return risky
+
+        def done(risky):
+            if isinstance(risky, Exception) or root != self.root:
+                return
+            for f, box in self.boxes.items():
+                flag = getattr(box, "flag", None)
+                if flag is None:
+                    flag = box.flag = QGraphicsSimpleTextItem("!", box)
+                    flag.setFont(QFont("Consolas", 16, QFont.Bold))
+                    flag.setBrush(QBrush(QColor("#f85149")))
+                    flag.setPos(box.boundingRect().left() + 8, box.boundingRect().top() + 4)
+                    flag.setToolTip("May contain a password or key")
+                flag.setVisible(f in risky)
+
+        in_background(self, work, done)
+
     def mark_git(self):
         """Letter badge on each changed file's box: M changed, A added, ? new."""
         if not (self.stack.currentIndex() and self.root and Path(self.root).is_dir()):
+            if self.stack.currentIndex():
+                self.mark_secrets()
             return
+        self.mark_secrets()
         root = self.root
 
         def done(status):
@@ -264,6 +320,10 @@ class Extras(Workspaces):
                 letter = status.get(os.path.normcase(box.path), "")
                 badge.setText(letter)
                 badge.setBrush(QBrush(QColor("#3fb950" if letter in "A?" else "#d29922")))
+            changed = {f for f in self.boxes if os.path.normcase(f) in status}
+            keep = changed | {user for user, used in self.links if used in changed}
+            for f, box in self.boxes.items():
+                box.setOpacity(0.25 if self.only_changes and f not in keep else 1.0)
 
         in_background(self, lambda: {os.path.normcase(p): s for p, s in git_status(root).items()}, done)
 
