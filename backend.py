@@ -11,6 +11,8 @@ INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.
               # caches and app data: hundreds of thousands of files nobody searches for by name
               "appdata", ".cache", ".gradle", ".npm", ".nuget", ".cargo", ".rustup", "site-packages"}
 LIMIT = 1000  # shortcut: the map is built on the UI thread; collapse folders if this gets slow
+SHARED = ".athenaeum.json"  # line edits kept in the project, so they can be committed
+EDITS = ("links", "removed", "rejected", "labels")
 BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -21,6 +23,8 @@ def scan(root, limit=LIMIT):
     for folder, dirs, names in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP)
         for n in sorted(names):
+            if n == SHARED:  # it names files, so it would link to all of them
+                continue
             found.append(Path(folder, n))
             if len(found) >= limit:
                 return found
@@ -88,6 +92,96 @@ def _specs(ext, text):
     return specs
 
 
+SCRIPTS = {".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte"}
+IMPORTED = re.compile(r"""(?:\bfrom|\bimport|\brequire)\s*\(?\s*["']([^"'\n]+)["']""")
+JSON_STRING = r'"(?:\\.|[^"\\])*"'
+
+
+def _jsonc(path):
+    """A tsconfig as a dict. It may hold comments and trailing commas; {} when unreadable."""
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="ignore")
+        # strings are matched first, so the "/*" inside "@/*" is not taken for a comment
+        for junk in (r"//[^\n]*|/\*.*?\*/", r",(?=\s*[}\]])"):
+            text = re.sub(f"({JSON_STRING})|{junk}", lambda m: m.group(1) or " ", text, flags=re.S)
+        data = json.loads(text)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _options(config, seen):
+    """(baseUrl folder or None, paths, folder that paths are relative to), following 'extends'."""
+    if config in seen or len(seen) > 20:
+        return None, {}, None
+    seen = seen | {config}
+    data = _jsonc(config)
+    base, paths, home = None, {}, None
+    parents = data.get("extends", [])
+    for name in [parents] if isinstance(parents, str) else parents if isinstance(parents, list) else []:
+        # shortcut: a config that comes from a package is not followed
+        if isinstance(name, str) and name.startswith("."):
+            parent = config.parent / name
+            if not parent.is_file():
+                parent = parent.with_name(parent.name + ".json")
+            b, p, h = _options(Path(os.path.normpath(parent)), seen)
+            base = b or base
+            if p:
+                paths, home = p, h
+    own = data.get("compilerOptions")
+    own = own if isinstance(own, dict) else {}
+    if isinstance(own.get("baseUrl"), str):
+        base = os.path.normpath(os.path.join(config.parent, own["baseUrl"]))
+    if isinstance(own.get("paths"), dict):
+        paths, home = own["paths"], str(config.parent)
+    return base, paths, home
+
+
+def _project_options(config):
+    base, paths, home = _options(config, frozenset())
+    references = _jsonc(config).get("references")
+    if not paths and isinstance(references, list):  # Vite keeps paths in tsconfig.app.json
+        for ref in references:
+            if isinstance(ref, dict) and isinstance(ref.get("path"), str):
+                other = config.parent / ref["path"]
+                other = other / "tsconfig.json" if other.is_dir() else other
+                b, p, h = _options(Path(os.path.normpath(other)), frozenset())
+                if p:
+                    return b or base, p, h
+    return base, paths, home
+
+
+def _ts_options(folder, root, cache):
+    """Options of the nearest tsconfig.json or jsconfig.json, no higher than the project."""
+    if folder not in cache:
+        config = next((folder / n for n in ("tsconfig.json", "jsconfig.json") if (folder / n).is_file()), None)
+        if config:
+            cache[folder] = _project_options(config)
+        elif folder == root or root not in folder.parents:
+            cache[folder] = None, {}, None
+        else:
+            cache[folder] = _ts_options(folder.parent, root, cache)
+    return cache[folder]
+
+
+def _aliased(spec, options):
+    """Paths that 'spec' may stand for under 'paths' or 'baseUrl'."""
+    base, paths, home = options
+    best = None  # (length of the fixed prefix, targets, text matched by *)
+    for pattern, targets in paths.items():
+        head, star, tail = pattern.partition("*")
+        if not star and spec == pattern:
+            best = (math.inf, targets, "")
+            break
+        if star and len(spec) >= len(head) + len(tail) and spec.startswith(head) and spec.endswith(tail) \
+                and (best is None or len(head) > best[0]):
+            best = (len(head), targets, spec[len(head):len(spec) - len(tail)])
+    if best and isinstance(best[1], list):
+        return [os.path.normpath(os.path.join(base or home, t.replace("*", best[2])))
+                for t in best[1] if isinstance(t, str)]
+    return [os.path.normpath(os.path.join(base, spec))] if base and not spec.startswith((".", "/")) else []
+
+
 def _candidates(path, ext):
     tries = [path, path + ext]
     if ext in {".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte"}:
@@ -130,10 +224,24 @@ def find_links(root, files):
             found = re.search(r"^module\s+(\S+)", read_text(f) or _plain(f), re.M)
             go_module = found.group(1) if found else ""
 
+    configs = {}
     for f, text in texts.items():
         ext = f.suffix.lower()
+        options = _ts_options(f.parent, root, configs) if ext in SCRIPTS else (None, {}, None)
+        if options[0] or options[1]:
+            for spec in IMPORTED.findall(text):
+                for path in _aliased(spec, options):
+                    tries = map(os.path.normcase, _candidates(path, ext))
+                    hit = next((by_path[k] for k in tries if k in by_path), None)
+                    if hit:
+                        if hit != f:
+                            links.add((f, hit))
+                        break
         for spec in _specs(ext, text):
             spec = spec.replace("\\", "/")
+            if (options[0] or options[1]) and any(
+                    os.path.normcase(k) in by_path for p in _aliased(spec, options) for k in _candidates(p, ext)):
+                continue  # the tsconfig decides what this one means
             bases = [f.parent, root]
             if spec.startswith("package:"):  # Dart
                 spec, bases = spec.split("/", 1)[-1], [root / "lib"]
@@ -304,6 +412,76 @@ def ai_suggest(files, known, url=OLLAMA, model="nomic-embed-text", threshold=0.7
     scored.sort(key=lambda s: -s[0])
     good = [(s, a, b) for s, a, b in scored if s >= threshold and frozenset((a, b)) not in taken]
     return {(a, b): f"AI {score:.0%}" for score, a, b in good[:limit]}
+
+
+# ---------------------------------------------------------------- line edits kept in the project
+
+def _relative(root, path):
+    """path as saved in the shared file, or None when it is outside the project."""
+    rest = _inside(path, root)
+    return rest.lstrip("/\\").replace(os.sep, "/") or None if rest is not None else None
+
+
+def _safe(name):
+    """The shared file may come from anyone's repository: only paths that stay inside the project."""
+    return isinstance(name, str) and bool(name) and not name.startswith(("/", "\\")) \
+        and ":" not in name and ".." not in name.replace("\\", "/").split("/")
+
+
+def _read_shared(file):
+    """{kind: rows}; empty lists when there is no file, None when it cannot be understood."""
+    try:
+        data = json.loads(file.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError, RecursionError):
+        return None  # for example merge conflict markers: leave it for the person to fix
+    if not isinstance(data, dict):
+        return None
+    found = {}
+    for kind in EDITS:
+        rows = data.get(kind, [])
+        width = 3 if kind == "labels" else 2
+        found[kind] = [row for row in rows if isinstance(row, list) and len(row) == width
+                       and all(isinstance(x, str) for x in row) and _safe(row[0]) and _safe(row[1])] \
+            if isinstance(rows, list) else []
+    return found
+
+
+def sync_shared(root, data):
+    """Merge a project's line edits with its .athenaeum.json. False when that file is unreadable.
+
+    data["shared"] is what both sides last agreed on, which tells a local change from one
+    that arrived in the file (a git pull, another branch)."""
+    root, file = str(root), Path(root, SHARED)
+    if not os.path.isdir(root) or file.is_symlink():
+        return True
+    disk = _read_shared(file)
+    if disk is None:
+        return False
+    agreed, merged = data.get("shared", {}), {}
+    for kind in EDITS:
+        local, outside = [], []
+        for row in data.get(kind, []):
+            a, b = _relative(root, row[0]), _relative(root, row[1])
+            if a and b:
+                local.append([a, b, *row[2:]])
+            else:
+                outside.append(row)  # names a file elsewhere on this computer: stays here
+        base = agreed.get(kind, [])
+        rows = disk[kind] + [r for r in local if r not in base]
+        rows = [r for r in rows if not (r in base and r not in local)]
+        # one entry per pair; for labels the newest text wins
+        merged[kind] = sorted({(r[0], r[1]): r for r in rows}.values())
+        data[kind] = [[str(Path(root, r[0])), str(Path(root, r[1])), *r[2:]] for r in merged[kind]] + outside
+    data["shared"] = merged
+    changed = any(merged[kind] != disk[kind] for kind in EDITS)
+    if changed and (file.exists() or any(merged.values())):
+        temp = file.with_name(file.name + ".tmp")
+        text = json.dumps({"version": 1, **merged}, indent=2, ensure_ascii=False)
+        temp.write_text(text + "\n", encoding="utf-8", newline="\n")
+        os.replace(temp, file)
+    return True
 
 
 # ---------------------------------------------------------------- database

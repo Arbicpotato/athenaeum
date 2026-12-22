@@ -356,3 +356,56 @@ def test_failed_rename_says_where_the_file_went(tmp_path):
     _, errors = backend.apply_rename([(tmp_path / "x", tmp_path / "y"), (tmp_path / "y", tmp_path / "z")])
     stranded = next(tmp_path.glob(".renaming-*"))
     assert stranded.read_text() == "y" and stranded.name in str(errors[0][1])
+
+
+def test_tsconfig_aliases(tmp_path):
+    make(tmp_path, {
+        "tsconfig.json": '{"files": [], "references": [{"path": "./tsconfig.app.json"}]}',
+        "tsconfig.base.json": '{"compilerOptions": {"paths": {"@ui/*": ["./src/ui/*"], "~db": ["./src/db.ts"]}}}',
+        "tsconfig.app.json": '{ // comment\n "extends": "./tsconfig.base", /* more */ }',
+        "src/a.ts": "import B from '@ui/Button'\nimport { db } from '~db'\nimport r from 'react'\n",
+        "src/ui/Button.tsx": "", "src/db.ts": "", "src/react.ts": "",
+        "web/jsconfig.json": '{"compilerOptions": {"baseUrl": "src", "paths": {"@/*": ["app/*"],},},}',
+        "web/src/main.js": "const x = require('@/x')\nimport y from 'lib/y'\n",
+        "web/src/app/x.js": "", "web/src/lib/y.js": "",
+    })
+    found = {(a, b) for a, b in links(tmp_path) if not a.endswith(".json")}
+    assert found == {("src/a.ts", "src/ui/Button.tsx"), ("src/a.ts", "src/db.ts"),
+                     ("web/src/main.js", "web/src/app/x.js"), ("web/src/main.js", "web/src/lib/y.js")}
+
+
+def test_shared_edits(tmp_path):
+    one, two = tmp_path / "one", tmp_path / "two"
+    make(one, {"a.py": "", "b.py": ""})
+    make(two, {"a.py": "", "b.py": ""})
+    pair = lambda root, a="a.py", b="b.py": [str(root / a), str(root / b)]
+    shared = one / backend.SHARED
+
+    assert backend.sync_shared(one, {}) and not shared.exists()  # nothing edited, no file
+    mine = {"links": [pair(one), [str(one / "a.py"), str(tmp_path / "elsewhere.txt")]]}
+    assert backend.sync_shared(one, mine)
+    assert json.loads(shared.read_text())["links"] == [["a.py", "b.py"]]  # relative, inside only
+    assert len(mine["links"]) == 2
+    assert shared not in backend.scan(one)
+
+    (two / backend.SHARED).write_text(shared.read_text())  # someone else clones it
+    theirs = {}
+    backend.sync_shared(two, theirs)
+    assert theirs["links"] == [pair(two)]
+
+    theirs["links"], theirs["removed"] = [], [pair(two, "b.py", "a.py")]
+    backend.sync_shared(two, theirs)
+    shared.write_text((two / backend.SHARED).read_text())  # ...and their change is pulled back
+    backend.sync_shared(one, mine)
+    assert mine["links"] == [[str(one / "a.py"), str(tmp_path / "elsewhere.txt")]]
+    assert mine["removed"] == [pair(one, "b.py", "a.py")]
+
+
+def test_shared_file_is_not_trusted(tmp_path):
+    shared = tmp_path / backend.SHARED
+    shared.write_text(json.dumps({"links": [["../x", "a"], ["/etc/passwd", "a"], ["C:/x", "a"], [1, 2], "no"]}))
+    data = {}
+    assert backend.sync_shared(tmp_path, data) and data["links"] == []
+    shared.write_text("<<<<<<< HEAD\n")
+    assert not backend.sync_shared(tmp_path, {"links": [[str(tmp_path / "a"), str(tmp_path / "b")]]})
+    assert shared.read_text() == "<<<<<<< HEAD\n"

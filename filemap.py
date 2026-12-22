@@ -1137,12 +1137,42 @@ class Window(Extras, FileOps, QMainWindow):
         else:
             return
         self.add_file_actions(menu, paths)
+        if self.stack.currentIndex() and all(p in self.boxes for p in paths):
+            self.add_line_actions(menu, paths)
         if len(paths) == 1 and paths[0].is_file() and not history.has_git(paths[0]):
             menu.addAction("Earlier versions...", lambda: self.show_versions(paths[0]))
         folder = (paths[0] if paths[0].is_dir() else paths[0].parent) if paths else self.current_folder()
         menu.addAction("Open terminal here", lambda: devtools.terminal(self, folder))
         menu.addAction("Open in VS Code", lambda: devtools.vscode(self, folder))
         menu.exec(pos)
+
+    # ---- lines the person draws or brings back
+
+    def add_line_actions(self, menu, paths):
+        if len(paths) == 2:
+            for a, b in (paths, paths[::-1]):
+                if (a, b) not in self.links:
+                    menu.addAction(f"Draw line {a.name} \u2192 {b.name}".replace("&", "&&"),
+                                   lambda a=a, b=b: self.add_line(a, b))
+        if len(paths) == 1:
+            path = str(paths[0])
+            count = sum(path in pair for pair in self.data()["removed"])
+            if count:
+                menu.addAction(f"Show hidden lines ({count})", lambda: self.show_hidden(path))
+
+    def add_line(self, a, b):
+        d, pair = self.data(), [str(a), str(b)]
+        d["removed"] = [x for x in d["removed"] if x != pair]
+        d["rejected"] = [x for x in d["rejected"] if x not in (pair, pair[::-1])]
+        if pair not in d["links"]:
+            d["links"].append(pair)
+        self.changed()
+
+    def show_hidden(self, path):
+        d = self.data()
+        d["removed"] = [x for x in d["removed"] if path not in x]
+        self.stamp = None
+        self.changed()
 
     # ---- version snapshots, running apps and the pond's reactions
 
@@ -1615,7 +1645,18 @@ class Window(Extras, FileOps, QMainWindow):
             self.data()["pos"].update({str(p): [b.x(), b.y()] for p, b in self.boxes.items()})
         self.write()
 
+    def sync_edits(self):
+        """Keep line edits in step with the project's .athenaeum.json."""
+        if not self.key or self.key.startswith(VIRTUAL) or self.key not in self.saved:
+            return
+        try:
+            if not backend.sync_shared(self.key, self.data()):
+                self.statusBar().showMessage(f"{backend.SHARED} is not valid JSON, so it was left as it is.")
+        except OSError as e:
+            self.statusBar().showMessage(f"Could not save {backend.SHARED}: {e}")
+
     def write(self):
+        self.sync_edits()
         self.prefs["dark"] = self.dark
         try:
             self.store.save()
@@ -1766,6 +1807,11 @@ class Window(Extras, FileOps, QMainWindow):
                 stamp.append((f, f.stat().st_mtime))
             except OSError:
                 continue
+        if not key.startswith(VIRTUAL):  # redraw when a pull or an editor changes the shared edits
+            try:
+                stamp.append((Path(key, backend.SHARED), Path(key, backend.SHARED).stat().st_mtime))
+            except OSError:
+                pass
         return files, stamp + [(p, p.exists()) for p in remembered]
 
     def watch(self):
