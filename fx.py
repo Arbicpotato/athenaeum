@@ -423,14 +423,15 @@ class Life:
             p.rotate(turn // 45 * 45)
             p.drawPixmap(-12, -10, petal)
             p.restore()
-        night = self.fireflies and late(time.localtime().tm_hour)
+        night = self.fireflies and (dark or late(time.localtime().tm_hour))
         for mote in self.motes:
             c = self.spot(mote, w, h)
             shine = max(0.0, math.sin(self.tick * 0.05 * mote[3] + mote[2] * 3))
             if night:
-                halo, core = ((245, 225, 120), (255, 245, 180)) if dark else ((240, 180, 30), (205, 135, 0))
-                block(p, c.x() - PIXEL, c.y() - PIXEL, QColor(*halo, int(20 + 60 * shine)), 3, 3)
-                block(p, c.x(), c.y(), QColor(*core, int(90 + 165 * shine)))
+                halo, core = ((255, 220, 70), (255, 250, 190)) if dark else ((255, 170, 0), (215, 110, 0))
+                glow(p, c.x(), c.y(), 11, QColor(*halo, int(60 + 90 * shine)))
+                block(p, c.x() - PIXEL, c.y() - PIXEL, QColor(*halo, int(50 + 90 * shine)), 3, 3)
+                block(p, c.x(), c.y(), QColor(*core, int(160 + 95 * shine)))
             elif shine > 0.3:
                 white = QColor(255, 255, 255, int(240 * shine))
                 arm = 2 if shine > 0.75 else 1
