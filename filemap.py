@@ -546,11 +546,19 @@ class Pond(QGraphicsView):
         if self.pan is None:
             return super().mouseReleaseEvent(e)
         self.pan = None
+        self.viewport().setCursor(Qt.OpenHandCursor)
 
     def mousePressEvent(self, e):
         empty = self.itemAt(e.position().toPoint()) is None or isinstance(self.itemAt(e.position().toPoint()), Frame)
-        if e.button() == Qt.MiddleButton or (e.button() == Qt.LeftButton and e.modifiers() & Qt.ControlModifier and empty):
+        select = e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)
+        if e.button() == Qt.MiddleButton or (e.button() == Qt.LeftButton and empty and not select):
+            if e.button() == Qt.LeftButton:
+                self.scene().clearSelection()
+                if self.itemAt(e.position().toPoint()) is None:  # keep click-to-feed
+                    self.shoal.feed(e.position().x() / max(self.viewport().width(), 1),
+                                    e.position().y() / max(self.viewport().height(), 1))
             self.pan = e.position()
+            self.viewport().setCursor(Qt.ClosedHandCursor)
             return
         if self.itemAt(e.position().toPoint()) is None:
             x = e.position().x() / max(self.viewport().width(), 1)
@@ -608,7 +616,8 @@ class Window(Extras, FileOps, QMainWindow):
         self.view = Pond(self.scene)
         self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag)
-        self.view.setToolTip("Drag to select. Ctrl+drag or middle-drag to move the map.")
+        self.view.viewport().setCursor(Qt.OpenHandCursor)
+        self.view.setToolTip("Drag to move the map. Ctrl+drag to select.")
         self.view.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
 
         tools = QHBoxLayout(self.view)
