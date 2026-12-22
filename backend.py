@@ -547,9 +547,13 @@ def apply_rename(pairs):
             temp.rename(b)
             done.append((a, b))
         except OSError as e:
-            errors.append((a, e))
-            if not a.exists():
+            try:
+                if a.exists():  # another file of this batch already took the old name
+                    raise OSError
                 temp.rename(a)
+            except OSError:
+                e = OSError(f"{e}. The file is now at {temp.name} in the same folder.")
+            errors.append((a, e))
     return done, errors
 
 

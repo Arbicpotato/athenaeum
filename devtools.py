@@ -3,7 +3,8 @@ import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QPushButton, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout)
 
 from panels import in_background
 
@@ -49,9 +50,26 @@ def commands(folder):
     return found
 
 
+def confirm(win, folder, command, detail):
+    """Show everything that will run, however long, and ask."""
+    box = QDialog(win)
+    box.setWindowTitle("Run command")
+    box.resize(640, 360)
+    col = QVBoxLayout(box)
+    col.addWidget(QLabel(f"Run this in {folder}?\n{command}\n\nOnly run code you trust. It runs:",
+                         textFormat=Qt.PlainText, wordWrap=True))
+    text = QPlainTextEdit(detail, readOnly=True)
+    col.addWidget(text)
+    buttons = QDialogButtonBox(QDialogButtonBox.Yes | QDialogButtonBox.No)
+    buttons.button(QDialogButtonBox.No).setDefault(True)
+    buttons.accepted.connect(box.accept)
+    buttons.rejected.connect(box.reject)
+    col.addWidget(buttons)
+    return box.exec() == QDialog.Accepted
+
+
 def run(win, folder, command, detail):
-    text = f"Run this in {folder}?\n\n{command}\n\n{detail[:600]}\n\nOnly run code you trust."
-    if QMessageBox.question(win, "Run command", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+    if not confirm(win, folder, command, detail):
         return
     if sys.platform != "win32":
         return win.statusBar().showMessage("This works on Windows only.")

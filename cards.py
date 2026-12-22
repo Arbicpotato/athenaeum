@@ -3,8 +3,8 @@ import os, time
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QRectF, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
+from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget
 
 import devtools, gitui
@@ -15,13 +15,59 @@ LANGUAGES = {".py": "Python", ".js": "JavaScript", ".ts": "TypeScript", ".tsx": 
              ".php": "PHP", ".html": "HTML", ".css": "CSS", ".ipynb": "Notebook", ".dart": "Dart", ".kt": "Kotlin"}
 
 
+PICTURES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".ico", ".svg"}
+LOGOS = ("logo", "app_icon", "app-icon", "appicon", "icon", "ic_launcher", "favicon")  # best first
+SCENES = ("banner", "cover", "screenshot", "preview", "hero", "background", "splash", "opengraph", "og-image")
+
+
+def load(path, side):
+    """A small QImage (safe off the UI thread), or None when there is no readable picture."""
+    if path is None:
+        return None
+    reader = QImageReader(str(path))
+    size = reader.size()
+    if size.isValid():
+        reader.setScaledSize(size.scaled(QSize(side, side), Qt.KeepAspectRatio))
+    image = reader.read()
+    return None if image.isNull() else image
+
+
+def blur(image):
+    """Shrink far down, then grow again: cheap and soft."""
+    return image.scaledToWidth(32, Qt.SmoothTransformation).scaledToWidth(160, Qt.SmoothTransformation) \
+                .scaledToWidth(640, Qt.SmoothTransformation)
+
+
+def pictures(found):
+    """(logo, background) images picked from a project's picture files."""
+    def weight(f):
+        try:
+            return f.stat().st_size
+        except OSError:
+            return 0
+
+    logos = sorted((f for f in found if f.stem.lower().startswith(LOGOS)),
+                   key=lambda f: (next(i for i, n in enumerate(LOGOS) if f.stem.lower().startswith(n)),
+                                  len(f.parts), -weight(f)))
+    scenes = [f for f in found if any(n in f.stem.lower() for n in SCENES)] or \
+             [f for f in found if f not in logos and weight(f) > 20_000]
+    logo = next(filter(None, (load(f, 128) for f in logos[:5])), None)
+    scene = load(max(scenes, key=weight), 640) if scenes else None
+    scene = scene or logo
+    return logo, blur(scene) if scene else None
+
+
 def facts(folder):
     """What a card shows. Read on a background thread; large projects are sampled."""
     folder, kinds, newest, seen, about, git = Path(folder), Counter(), 0, 0, "", "Not a Git project"
+    images = []
     for here, dirs, names in os.walk(folder):
         dirs[:] = [d for d in dirs if d not in devtools.CLUTTER | {".git", "__pycache__"}]
         for name in names:
-            kinds[LANGUAGES.get(os.path.splitext(name)[1].lower())] += 1
+            ext = os.path.splitext(name)[1].lower()
+            kinds[LANGUAGES.get(ext)] += 1
+            if ext in PICTURES:
+                images.append(Path(here, name))
             try:
                 newest = max(newest, os.stat(os.path.join(here, name)).st_mtime)
             except OSError:
@@ -42,7 +88,8 @@ def facts(folder):
         git = f"Branch {branch}  ·  {len(changed)} uncommitted"
     except Exception:  # no Git, or not a repository
         pass
-    return {"about": about, "git": git, "language": kinds.most_common(1)[0][0] if kinds else "No code found",
+    logo, back = pictures(images)
+    return {"logo": logo, "back": back, "about": about, "git": git, "language": kinds.most_common(1)[0][0] if kinds else "No code found",
             "changed": time.strftime("Last changed %d %b %Y", time.localtime(newest)) if newest else ""}
 
 
@@ -92,36 +139,92 @@ class Stage(QWidget):
             return p.drawText(self.rect(), Qt.AlignCenter, "No projects match.")
         near = [i for i in range(int(self.at) - 2, int(self.at) + 3) if 0 <= i < len(keys)]
         for i in sorted(near, key=lambda i: -abs(i - self.at)):  # the middle card is painted last, on top
-            r = self.rect_for(i)
-            p.setOpacity(max(0.0, 1 - 0.55 * min(abs(i - self.at), 1)))
-            p.setPen(QPen(QColor(c["edge"]), 1.5))
-            p.setBrush(QColor(c["panel"]))
-            p.drawRoundedRect(r, 22, 22)
-            self.write(p, r.adjusted(28, 24, -28, -24), keys[i], QColor(c["text"]))
+            self.card(p, self.rect_for(i), keys[i], c)
 
-    def write(self, p, r, key, color):
+    def card(self, p, r, key, c):
         name, path, info, status = self.deck.describe(key)
-        y = r.top()
-        rows = [(name, 22, True, 1.0), (path, 9, False, 0.65), (status, 11, True, 0.9)]
-        if info is None:
-            rows.append(("Reading...", 11, False, 0.65))
-        elif info:
-            rows += [(info["about"], 12, False, 0.9), (info["language"], 11, False, 0.8),
-                     (info["git"], 11, False, 0.8), (info["changed"], 11, False, 0.65)]
-        solid = p.opacity()
-        for text, size, bold, fade in rows:
-            if not text:
-                continue
+        info, ink, solid = info if info is not None else {"about": "Reading..."}, QColor(c["text"]), p.opacity()
+        shape = QPainterPath()
+        shape.addRoundedRect(r, 22, 22)
+        p.save()
+        p.setClipPath(shape)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.fillRect(r, QColor(c["panel"]))
+        back = info.get("back") or self.deck.win.blurred  # no picture in the project: use the blurred pond
+        if isinstance(back, QImage):
+            p.drawImage(r, back, self.crop(back.size(), r))
+        else:
+            p.drawPixmap(r, back, self.crop(back.size(), r))
+        veil = QLinearGradient(r.topLeft(), r.bottomLeft())
+        for at, alpha in ((0, 150), (1, 232)):  # keeps text readable over any picture
+            color = QColor(c["panel"])
+            color.setAlpha(alpha)
+            veil.setColorAt(at, color)
+        p.fillRect(r, veil)
+        p.restore()
+        p.setPen(QPen(QColor("#3fa7a0" if key == self.deck.key() else c["edge"]), 1.5))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(shape)
+
+        def text(rect, words, size, bold=False, fade=1.0, elide=Qt.ElideRight, color=ink, align=Qt.AlignLeft):
             p.setFont(QFont("Segoe UI", size, QFont.Bold if bold else QFont.Normal))
             p.setPen(color)
             p.setOpacity(solid * fade)
-            line = p.fontMetrics().height()
-            if y + line > r.bottom():
-                break
-            p.drawText(QRectF(r.left(), y, r.width(), line), Qt.AlignLeft,
-                       p.fontMetrics().elidedText(text, Qt.ElideMiddle if text == path else Qt.ElideRight, int(r.width())))
-            y += line + 10
-        p.setOpacity(solid)
+            p.drawText(rect, align | Qt.AlignVCenter, p.fontMetrics().elidedText(words, elide, int(rect.width())))
+            p.setOpacity(solid)
+
+        inner = r.adjusted(28, 26, -28, -22)
+        tile = QRectF(inner.left(), inner.top(), 64, 64)
+        logo = info.get("logo")
+        if logo:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 225))
+            p.drawRoundedRect(tile, 16, 16)
+            size = logo.size().scaled(48, 48, Qt.KeepAspectRatio)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(QRectF(tile.center().x() - size.width() / 2, tile.center().y() - size.height() / 2,
+                               size.width(), size.height()), logo)
+        else:  # no logo: the first letter on the app's gradient
+            shade = QLinearGradient(tile.topLeft(), tile.bottomRight())
+            shade.setColorAt(0, QColor("#3fa7a0"))
+            shade.setColorAt(1, QColor("#4b8fc4"))
+            p.setPen(Qt.NoPen)
+            p.setBrush(shade)
+            p.drawRoundedRect(tile, 16, 16)
+            text(tile, name[:1].upper(), 24, True, color=QColor("white"), align=Qt.AlignHCenter)
+        left = tile.right() + 16
+        text(QRectF(left, tile.top(), inner.right() - left, 40), name, 20, True)
+        text(QRectF(left, tile.top() + 40, inner.right() - left, 24), path, 9, fade=0.7, elide=Qt.ElideMiddle)
+
+        def chips(y, items):
+            x = inner.left()
+            for words, fill in items:
+                p.setFont(QFont("Segoe UI", 10))
+                width = p.fontMetrics().horizontalAdvance(words) + 26
+                if x + width > inner.right():
+                    break
+                p.setPen(Qt.NoPen)
+                p.setBrush(fill)
+                p.drawRoundedRect(QRectF(x, y, width, 28), 14, 14)
+                text(QRectF(x, y, width, 28), words, 10, color=ink, align=Qt.AlignHCenter)
+                x += width + 8
+
+        teal = QColor(63, 167, 160, 65)
+        y = tile.bottom() + 20
+        if info.get("about"):
+            text(QRectF(inner.left(), y, inner.width(), 26), info["about"], 12, fade=0.9)
+        y += 40
+        chips(y, [(status, teal), *((info[k], teal) for k in ("language",) if info.get(k))])
+        foot = "   ·   ".join(info[k] for k in ("git", "changed") if info.get(k))
+        if foot and inner.bottom() - 22 > y + 30:
+            text(QRectF(inner.left(), inner.bottom() - 22, inner.width(), 22), foot, 10, fade=0.75)
+
+    @staticmethod
+    def crop(size, r):
+        """The middle part of a picture that has the card's proportions."""
+        k = min(size.width() / r.width(), size.height() / r.height())
+        w, h = r.width() * k, r.height() * k
+        return QRectF((size.width() - w) / 2, (size.height() - h) / 2, w, h)
 
     def keyPressEvent(self, e):
         step = {Qt.Key_Left: -1, Qt.Key_Right: 1}.get(e.key())

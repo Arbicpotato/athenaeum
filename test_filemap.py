@@ -217,7 +217,7 @@ def test_window(tmp_path, monkeypatch):
 
     # a project, plus a file from outside it
     win.add_project(project)
-    assert len(win.boxes) == 2 and len(win.links) == 1
+    assert len(win.boxes) == 2 and wait(app, lambda: len(win.links) == 1)  # links arrive in the background
     win.add_to_project(win.key, [home / "notes.txt"])
     assert home / "notes.txt" in win.boxes and (home / "notes.txt").exists()
     win.focus(home / "notes.txt")
@@ -227,6 +227,7 @@ def test_window(tmp_path, monkeypatch):
     # moving inside the app keeps the note, status and membership
     win.perform_move([home / "notes.txt"], home / "other")
     moved = home / "other/notes.txt"
+    assert wait(app, lambda: moved in win.boxes)
     assert win.data()["notes"][str(moved)] == "remember" and str(moved) in win.data()["extra"]
     assert moved in win.boxes
 
@@ -347,3 +348,11 @@ def test_file_actions(tmp_path, monkeypatch):
     wait(app, lambda: False, 0.5)
     assert win.drives.count() >= 1 and not errors
     win.close()
+
+
+def test_failed_rename_says_where_the_file_went(tmp_path):
+    for n in "xyz":
+        (tmp_path / n).write_text(n)
+    _, errors = backend.apply_rename([(tmp_path / "x", tmp_path / "y"), (tmp_path / "y", tmp_path / "z")])
+    stranded = next(tmp_path.glob(".renaming-*"))
+    assert stranded.read_text() == "y" and stranded.name in str(errors[0][1])

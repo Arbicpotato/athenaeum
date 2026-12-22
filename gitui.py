@@ -9,10 +9,10 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QInputDialog, 
 from panels import in_background
 
 
-def git(folder, *args, timeout=120):
+def git(folder, *args, timeout=120, data=None):
     """Run Git and return its output. Raises OSError with Git's own message on failure."""
     done = subprocess.run(["git", "--literal-pathspecs", "-C", str(folder), *args], capture_output=True,
-                          timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                          input=data, timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if done.returncode:
         raise OSError((done.stderr or done.stdout).decode("utf-8", "replace").strip())
@@ -77,8 +77,10 @@ def push(top):
 
 
 def commit(top, files, message):
-    git(top, "add", "--", *files)
-    git(top, "commit", "-m", message, "--", *files)  # only the ticked files, even if others were staged
+    names = "\0".join(files).encode()  # through stdin: Windows limits how long a command line can be
+    listed = ("--pathspec-from-file=-", "--pathspec-file-nul")
+    git(top, "add", *listed, data=names)
+    git(top, "commit", "-m", message, *listed, data=names)  # only the ticked files, even if others were staged
 
 
 def pull(top):
@@ -128,21 +130,22 @@ def ask_clone(win):
 
 
 def show(win):
-    if not (win.key and os.path.isdir(win.key)):
+    key = win.current_project()
+    if not (key and os.path.isdir(key)):
         return win.statusBar().showMessage("Open a project folder first.")
     try:
         try:
-            top, found = changes(win.key)
+            top, found = changes(key)
         except OSError as e:
             if "not a git repository" not in str(e):
                 raise
-            if Path(win.key) == Path.home():
+            if Path(key) == Path.home():
                 return win.statusBar().showMessage("Git is not set up on your whole home folder, for safety.")
-            url = ask_new_repo(win, win.key)
+            url = ask_new_repo(win, key)
             if not url:
                 return
-            set_up(win.key, url)
-            top, found = changes(win.key)
+            set_up(key, url)
+            top, found = changes(key)
         if not git(top, "remote").strip():  # a repository that was never connected to GitHub
             url = ask_new_repo(win, top)
             if url:

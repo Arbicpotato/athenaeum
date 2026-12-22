@@ -4,7 +4,7 @@ Needs backend.py and panels.py beside this file.
 Data: ~/.filemap.db (projects, notes, settings) and ~/.filemap-index.db (search; safe to delete).
 Optional AI suggestions: install Ollama, then: ollama pull nomic-embed-text
 """
-import base64, math, os, random, sys
+import base64, math, os, random, sys, tempfile
 from pathlib import Path
 
 from shiboken6 import isValid
@@ -36,6 +36,20 @@ HERE = Path(__file__).resolve().parent
 STATUS = {"To do": "#6f95d6", "Doing": "#e8894a", "Done": "#4f9d69"}
 
 
+def tick():
+    """A white tick for ticked boxes, drawn once; style sheets can only load it from a file."""
+    path = Path(tempfile.gettempdir()) / "athenaeum-tick.png"
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor("white"), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.drawPolyline([QPointF(3, 8.5), QPointF(6.5, 12), QPointF(13, 4.5)])
+    p.end()
+    pm.save(str(path))
+    return path.as_posix()
+
+
 def theme(dark):
     bg, panel, text, edge, hi = (("#17262d", "#1f3138", "#e6eef0", "#35505a", "#2f4a54") if dark
                                  else ("#d8ecea", "#f7fbfa", "#1d2b33", "#cfe0de", "#dcefec"))
@@ -64,7 +78,11 @@ def theme(dark):
     QTreeView::item:selected, QListWidget::item:selected {{ background:rgba(63,167,160,95); color:{text}; }}
     QLabel#brand {{ color:#3fa7a0; font-size:18pt; }} QMenu {{ border:1px solid {edge}; padding:6px; }}
     QMenu::item {{ padding:7px 22px; }} QMenu::item:selected {{ background:#3fa7a0; color:white; }}
-    QToolTip {{ border:1px solid {edge}; padding:5px; }}"""
+    QToolTip {{ border:1px solid {edge}; padding:5px; }}
+    QListWidget::indicator, QTreeView::indicator {{ width:16px; height:16px; border-radius:4px;
+        border:2px solid #6f8f8c; background:{panel}; }}
+    QListWidget::indicator:checked, QTreeView::indicator:checked {{
+        border:2px solid #3fa7a0; background:#3fa7a0; image:url("{tick()}"); }}"""
 
 
 def cover(win, pm):
@@ -581,6 +599,7 @@ class Window(Extras, FileOps, QMainWindow):
         self.resize(1280, 760)
         self.root, self.dark, self.boxes, self.links, self.stamp = None, False, {}, set(), None
         self.kind, self.key, self.history, self.ai, self.thinking = None, None, [], {}, False
+        self.analysed, self.analysing = {}, set()
         self.checking = False
         self.database = DATA / ".filemap.db"
         self.store = backend.Store(self.database, DATA / ".filemap.json")
@@ -745,9 +764,6 @@ class Window(Extras, FileOps, QMainWindow):
         col.addWidget(QLabel("Projects", objectName="head"))
         self.projects = QListWidget()
         self.shortcuts = QListWidget()
-        self.projects.setMaximumHeight(150)
-        self.projects.itemClicked.connect(lambda i: self.open_project(i.data(Qt.UserRole)))
-        col.addWidget(self.projects)
         add = QPushButton("+ Add project")
         add.clicked.connect(self.choose)
         col.addWidget(add)
@@ -1100,29 +1116,10 @@ class Window(Extras, FileOps, QMainWindow):
             self.perform_move(paths, Path(dialog.folder()).expanduser())
 
     def perform_move(self, paths, folder):
-        self.save()
-        done, problem = [], None
-        for p in paths:
-            try:
-                done.append((p, backend.move(p, folder)))
-            except OSError as e:
-                problem = (p, e)
-        if done:
+        if folder.is_dir():
             recent = [str(folder)] + [r for r in self.prefs.get("recent", []) if r != str(folder)]
             self.prefs["recent"] = recent[:8]
-            self.paths_changed(done)
-            def move_back():
-                pairs = []
-                for old, new in done:
-                    try:
-                        pairs.append((new, backend.move(new, old.parent)))
-                    except OSError as e:
-                        self.report(new, e)
-                self.paths_changed(pairs)
-
-            Toast(self, f"Moved {len(done)} item(s) to {folder.name or folder}", move_back)
-        if problem:
-            self.report(*problem)
+        self.transfer(paths, folder, True)  # background thread, with undo
 
     def rename_one(self, paths):
         if len(paths) != 1 or not paths[0].exists():
@@ -1332,11 +1329,16 @@ class Window(Extras, FileOps, QMainWindow):
         self.renamer.show_plan()
         self.details.hide()
 
+    def current_project(self):
+        """The card on screen in the card view, otherwise the open project."""
+        if self.tabs.currentIndex() == 1 and self.project_views.currentIndex() == 0:
+            return self.deck.key()
+        return self.key
+
     def remove_project(self, key=None):
-        item = self.projects.currentItem()
-        key = key or (item and item.data(Qt.UserRole))
+        key = key or self.current_project()
         if not key:
-            return self.statusBar().showMessage("Select a project in the list first.")
+            return self.statusBar().showMessage("Open a project or pick its card first.")
         for i in range(self.open_tabs.count()):
             if self.open_tabs.tabData(i) == key:
                 self.close_tab(i)
@@ -1530,11 +1532,15 @@ class Window(Extras, FileOps, QMainWindow):
         self.boxes = {}
         manual = {(Path(a), Path(b)) for a, b in self.data()["links"]}
         pairs = lambda key: {(Path(x[0]), Path(x[1])) for x in self.data()[key]}
-        found = find_links(self.root, files) | backend.find_mentions(files)
+        done = self.analysed.get(self.key)
+        if not done or done[0] != stamp:
+            self.analyse(stamp, files, manual, pairs("removed"), pairs("rejected"))
+        _, found, similar = done or (None, set(), {})  # old lines stay up while new ones are worked out
         self.links = (found - pairs("removed")) | manual
         skip = self.links | pairs("rejected") | pairs("removed")
-        guesses = backend.find_guesses(files, skip)
-        taken = {frozenset(p) for p in skip} | {frozenset(p) for p in guesses}
+        taken = {frozenset(p) for p in skip}
+        guesses = {p: why for p, why in similar.items() if frozenset(p) not in taken}
+        taken |= {frozenset(p) for p in guesses}
         for pair, why in self.ai.get(self.key, {}).items():
             if frozenset(pair) not in taken:
                 guesses[pair] = why
@@ -1587,7 +1593,33 @@ class Window(Extras, FileOps, QMainWindow):
         self.filter(self.search.text())
         self.show_details()
         note = f" (showing the first {LIMIT})" if len(files) >= LIMIT else ""
+        if self.key in self.analysing:
+            note += ", finding connections..."
         self.statusBar().showMessage(f"{len(files)} files, {len(self.links)} connections{note}")
+
+    def analyse(self, stamp, files, manual, removed, rejected):
+        """Read the files and find links on a background thread, then redraw."""
+        key, root = self.key, self.root
+        if key in self.analysing:
+            return
+        self.analysing.add(key)
+
+        def work():
+            found = find_links(root, files) | backend.find_mentions(files)
+            known = (found - removed) | manual | removed | rejected
+            return found, backend.find_guesses(files, known)
+
+        def finished(result):
+            self.analysing.discard(key)
+            failed = isinstance(result, Exception)
+            self.analysed[key] = (stamp, *((set(), {}) if failed else result))
+            if key == self.key:
+                self.stamp = None  # if refresh has to skip now, the timer redraws later
+                self.refresh(force=True)
+                if failed:
+                    self.statusBar().showMessage(f"Could not find connections: {result}")
+
+        in_background(self, work, finished)
 
     def snapshot(self, key, remembered):
         files, stamp = self.project_files(key), []
