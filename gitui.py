@@ -1,10 +1,11 @@
-"""Commit button: pick files, write a message, commit locally. Push is a separate button."""
+"""Commit button: pick files, read their changes, commit locally, undo it. Push is a separate button."""
 import os, re, subprocess
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-                               QVBoxLayout)
+from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
+                               QPushButton, QSplitter, QVBoxLayout)
 
 from panels import in_background
 
@@ -24,6 +25,97 @@ def changes(folder):
     top = git(folder, "rev-parse", "--show-toplevel").strip()
     out = git(top, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
     return top, [(item[:2], item[3:]) for item in out.split("\0") if item]
+
+
+def _head(top):
+    try:
+        git(top, "rev-parse", "-q", "--verify", "HEAD")
+        return True
+    except OSError:  # nothing committed yet
+        return False
+
+
+def diff(top, status, path):
+    """What a commit of this file would change, as diff text."""
+    if status != "??" and _head(top):
+        return git(top, "diff", "HEAD", "--no-color", "--no-ext-diff", "--no-textconv", "--", path)
+    try:
+        with open(Path(top) / path, "rb") as f:
+            data = f.read(2_000_000)
+    except OSError as e:
+        return f"Cannot read this file: {e}"
+    if b"\0" in data:
+        return "Binary file."
+    lines = data.decode("utf-8", "replace").splitlines()
+    return "\n".join([f"@@ new file, {len(lines)} lines @@", *("+" + line for line in lines)])
+
+
+def added(text):
+    """The added lines of a diff, without their '+'."""
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("@@"):
+            inside = True
+        elif line.startswith("diff --git"):
+            inside = False
+        elif inside and line.startswith("+"):
+            yield line[1:]
+
+
+SECRET_FILE = re.compile(r"(^|/)(\.env(\.(?!example$|sample$|template$)[\w.-]+)?|id_rsa|id_ed25519|credentials\.json"
+                         r"|[^/]+\.(pem|p12|pfx))$", re.I)
+SECRETS = [(name, re.compile(pattern)) for name, pattern in (
+    ("a private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("an AWS key", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("a GitHub token", r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_\w{50,})"),
+    ("an API key", r"\b(sk-[A-Za-z0-9_-]{24,}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[0-9A-Za-z-]{20,})"),
+    ("a password or key", r"""(?i)(password|passwd|secret|api_?key|access_?key|auth_?token|client_?secret)\w*["']?"""
+                          r"""\s*[:=]\s*["'](?!your|change|example|xxx|<|\$|\{)[^"'\s]{8,}["']"""))]
+
+
+def leaks(top, chosen):
+    """Warnings for [(status, path)] about to be committed. The secrets themselves are never repeated."""
+    found = []
+    for status, path in chosen:
+        if status.strip() == "D":
+            continue
+        if SECRET_FILE.search(path):
+            found.append(f"{path}: this kind of file usually holds secrets")
+            continue
+        lines = list(added(diff(top, status, path)))
+        found += [f"{path}: looks like it contains {name}" for name, pattern in SECRETS
+                  if any(pattern.search(line) for line in lines)]
+    return found
+
+
+def can_undo(top):
+    """True when the last commit exists only on this PC and is not a merge."""
+    try:
+        if len(git(top, "rev-list", "--parents", "-n", "1", "HEAD").split()) > 2:
+            return False
+        return not git(top, "branch", "-r", "--contains", "HEAD").strip()
+    except OSError:
+        return False
+
+
+def undo_commit(top):
+    """Take back the last commit. Files on disk are not touched."""
+    if not can_undo(top):
+        raise OSError("The last commit is already on GitHub, is a merge, or does not exist.")
+    if len(git(top, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 2:
+        git(top, "reset", "-q", "--mixed", "HEAD~1")
+    else:  # the very first commit has nothing before it
+        git(top, "update-ref", "-d", "HEAD")
+        git(top, "read-tree", "--empty")
+
+
+class DiffColors(QSyntaxHighlighter):
+    def highlightBlock(self, text):
+        color = {"+": "#2e9e55", "-": "#d9534f", "@": "#4b8fc4"}.get(text[:1])
+        if color:
+            style = QTextCharFormat()
+            style.setForeground(QColor(color))
+            self.setFormat(0, len(text), style)
 
 
 def set_up(folder, url):
@@ -157,17 +249,54 @@ def show(win):
     box = QDialog(win)
     box.setWindowTitle(f"Commit · {top}")
     box.setAttribute(Qt.WA_DeleteOnClose)
-    box.resize(640, 480)
+    box.resize(1040, 560)
     col, files = QVBoxLayout(box), QListWidget()
-    for status, path in found:
-        item = QListWidgetItem(f"{'new' if status == '??' else status.strip()}   {path}", files)
-        item.setData(Qt.UserRole, path)
-        item.setCheckState(Qt.Unchecked if status == "??" else Qt.Checked)  # new files may hold secrets
+    view = QPlainTextEdit(readOnly=True, lineWrapMode=QPlainTextEdit.NoWrap,
+                          placeholderText="Click a file to see the lines added and removed")
+    view.setFont(QFont("Consolas", 10))
+    DiffColors(view.document())
+
+    def show_diff(item, _=None):
+        if not item:
+            return view.clear()
+        try:
+            text = diff(top, item.data(Qt.UserRole + 1), item.data(Qt.UserRole))
+        except (OSError, subprocess.SubprocessError) as e:
+            text = str(e)
+        view.setPlainText(text[:200_000] or "No line changes.")
+
+    def fill(rows):
+        files.clear()
+        for status, path in rows:
+            item = QListWidgetItem(f"{'new' if status == '??' else status.strip()}   {path}", files)
+            item.setData(Qt.UserRole, path)
+            item.setData(Qt.UserRole + 1, status)
+            item.setCheckState(Qt.Unchecked if status == "??" else Qt.Checked)  # new files may hold secrets
+
+    files.currentItemChanged.connect(show_diff)
+    fill(found)
     message = QLineEdit(placeholderText="Commit message")
     changed = [os.path.basename(p) for s, p in found if s != "??"]
     if changed:
         message.setText("Update " + ", ".join(changed[:3]) + (" and more" if len(changed) > 3 else ""))
     commit_button, push_button = QPushButton("Commit"), QPushButton("Push")
+    undo_button = QPushButton("Undo last commit",
+                              toolTip="Only for commits not pushed yet. Your file changes stay.")
+    undo_button.setEnabled(can_undo(top))
+
+    def do_undo():
+        try:
+            last = git(top, "log", "-1", "--format=%s").strip()
+            if QMessageBox.question(box, "Undo last commit",
+                                    f"Undo '{last}'? Your file changes stay.") != QMessageBox.Yes:
+                return
+            undo_commit(top)
+            fill(changes(top)[1])
+        except (OSError, subprocess.SubprocessError) as e:
+            return QMessageBox.warning(box, "Could not undo", str(e))
+        message.setText(last)
+        undo_button.setEnabled(can_undo(top))
+        win.statusBar().showMessage("Commit undone. Your changes are still here.")
 
     def do_commit():
         rows = [files.item(i) for i in range(files.count())]
@@ -175,21 +304,34 @@ def show(win):
         if not chosen or not message.text().strip():
             return win.statusBar().showMessage("Tick at least one file and write a message.")
         try:
+            warnings = leaks(top, [(r.data(Qt.UserRole + 1), r.data(Qt.UserRole)) for r in chosen])
+            if warnings:
+                more = f"\n...and {len(warnings) - 12} more" if len(warnings) > 12 else ""
+                text = "\n".join(warnings[:12]) + more + "\n\nOnce pushed, a secret is hard to take back. Commit anyway?"
+                if QMessageBox.warning(box, "Possible secrets", text, QMessageBox.Yes | QMessageBox.No,
+                                       QMessageBox.No) != QMessageBox.Yes:
+                    return
             commit(top, [r.data(Qt.UserRole) for r in chosen], message.text().strip())
         except (OSError, subprocess.SubprocessError) as e:
             return win.report(top, e)
         for r in chosen:
             files.takeItem(files.row(r))
+        undo_button.setEnabled(can_undo(top))
+        win.cheer("commit")
         win.statusBar().showMessage("Committed on this PC. Press Push to upload.")
 
     def do_push():
         push_button.setEnabled(False)
+        undo_button.setEnabled(False)
         win.statusBar().showMessage("Pushing...")
 
         def done(result):
-            win.statusBar().showMessage(f"Push failed: {result}" if isinstance(result, Exception) else "Pushed.")
+            failed = isinstance(result, Exception)
+            win.statusBar().showMessage(f"Push failed: {result}" if failed else "Pushed.")
+            win.cheer("fail" if failed else "push")
             try:
                 push_button.setEnabled(True)
+                undo_button.setEnabled(can_undo(top))
             except RuntimeError:  # window already closed
                 pass
 
@@ -208,22 +350,33 @@ def show(win):
                 win.statusBar().showMessage("Pulled the latest changes.")
             try:
                 pull_button.setEnabled(True)
+                fill(changes(top)[1])
+                undo_button.setEnabled(can_undo(top))
+            except (OSError, subprocess.SubprocessError):
+                pass
             except RuntimeError:  # window already closed
                 pass
 
         in_background(win, lambda: pull(top), done)
 
     pull_button.clicked.connect(do_pull)
+    undo_button.clicked.connect(do_undo)
     commit_button.clicked.connect(do_commit)
     push_button.clicked.connect(do_push)
     row = QHBoxLayout()
     row.addWidget(pull_button)
     row.addWidget(commit_button)
     row.addWidget(push_button)
+    row.addWidget(undo_button)
     tick_all = QPushButton("Tick all (check for passwords first)")
     tick_all.clicked.connect(lambda: [files.item(i).setCheckState(Qt.Checked) for i in range(files.count())])
     col.addWidget(tick_all)
-    for w in (files, QLabel("Commit name (type your own)"), message):
+    panes = QSplitter()
+    panes.addWidget(files)
+    panes.addWidget(view)
+    panes.setSizes([380, 660])
+    col.addWidget(panes, 1)
+    for w in (QLabel("Commit name (type your own)"), message):
         col.addWidget(w)
     col.addLayout(row)
     box.show()

@@ -1,5 +1,5 @@
 """Glass pop-ups, the Ctrl+K menu, undo toasts, the sliding drawer and the lily pads."""
-import math, random
+import math, random, time
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient, QRegion
@@ -332,9 +332,16 @@ def moon(p, dark):
         glow(p, 1060, 190, 130, QColor(215, 235, 220, 55))
 
 
+def late(hour):
+    """Working late: from 10 at night until 5 in the morning."""
+    return hour >= 22 or hour < 5
+
+
 class Life:
     """Everything that moves besides the koi: petals, fireflies or sparkles, and swaying reeds.
     Positions are fractions of the view, so it fits any window size."""
+    blooms = 0  # pads in flower: one for each finished task
+    fireflies = True  # switched off from the Ctrl+K menu
 
     def __init__(self):
         rng = random.Random()
@@ -344,9 +351,9 @@ class Life:
                        for _ in range(22)]
         self.motes = [(rng.random(), rng.random(), rng.uniform(0, math.tau), rng.uniform(0.6, 1.4))
                       for _ in range(24)]
-        # floating pads: x, y, size, turn, flower
-        self.pads = ((0.17, 0.2, 50, 40, True), (0.23, 0.26, 28, 200, False), (0.83, 0.74, 58, 310, True),
-                     (0.76, 0.81, 30, 90, False), (0.21, 0.79, 36, 150, False), (0.82, 0.24, 34, 260, True))
+        # floating pads in the order they bloom: x, y, size, turn
+        self.pads = ((0.17, 0.2, 50, 40), (0.83, 0.74, 58, 310), (0.82, 0.24, 34, 260),
+                     (0.21, 0.79, 36, 150), (0.23, 0.26, 28, 200), (0.76, 0.81, 30, 90))
         self.sprites = {}
         # each clump: place along the bottom edge, then blades of (offset, lean, height, shade, phase)
         self.clumps = [(x, [(rng.uniform(-60, 60), rng.uniform(-55, 55), rng.uniform(70, 210), rng.random(),
@@ -379,10 +386,11 @@ class Life:
         return area
 
     def pad(self, i, dark):
-        if (i, dark) not in self.sprites:
-            _, _, size, turn, flower = self.pads[i]
-            self.sprites[i, dark] = pad_sprite(size, turn, dark, flower)
-        return self.sprites[i, dark]
+        flower = i < self.blooms
+        if (i, dark, flower) not in self.sprites:
+            _, _, size, turn = self.pads[i]
+            self.sprites[i, dark, flower] = pad_sprite(size, turn, dark, flower)
+        return self.sprites[i, dark, flower]
 
     def petal(self, dark):
         if ("petal", dark) not in self.sprites:
@@ -403,7 +411,7 @@ class Life:
         p.save()
         p.setRenderHint(QPainter.Antialiasing, False)
         p.setRenderHint(QPainter.SmoothPixmapTransform, False)
-        for i, (x, y, size, turn, _) in enumerate(self.pads):  # bob and drift, one art pixel at a time
+        for i, (x, y, size, turn) in enumerate(self.pads):  # bob and drift, one art pixel at a time
             sprite = self.pad(i, dark)
             dx = round(math.sin(self.tick * 0.018 + i * 2) * 2) * PIXEL
             dy = round(math.sin(self.tick * 0.05 + i) * 1.2) * PIXEL
@@ -415,12 +423,14 @@ class Life:
             p.rotate(turn // 45 * 45)
             p.drawPixmap(-12, -10, petal)
             p.restore()
+        night = self.fireflies and late(time.localtime().tm_hour)
         for mote in self.motes:
             c = self.spot(mote, w, h)
             shine = max(0.0, math.sin(self.tick * 0.05 * mote[3] + mote[2] * 3))
-            if dark:
-                block(p, c.x() - PIXEL, c.y() - PIXEL, QColor(245, 225, 120, int(20 + 60 * shine)), 3, 3)
-                block(p, c.x(), c.y(), QColor(255, 245, 180, int(90 + 165 * shine)))
+            if night:
+                halo, core = ((245, 225, 120), (255, 245, 180)) if dark else ((240, 180, 30), (205, 135, 0))
+                block(p, c.x() - PIXEL, c.y() - PIXEL, QColor(*halo, int(20 + 60 * shine)), 3, 3)
+                block(p, c.x(), c.y(), QColor(*core, int(90 + 165 * shine)))
             elif shine > 0.3:
                 white = QColor(255, 255, 255, int(240 * shine))
                 arm = 2 if shine > 0.75 else 1
@@ -465,7 +475,7 @@ def draw_lilies(p, dark):
     for cx, cy in ((120, 110), (1480, 140), (200, 800), (1400, 790), (820, 40)):
         for i in range(4):
             size = rng.randrange(32, 80)
-            pad = pad_sprite(size, rng.randrange(360), dark, i == 3 and cy != 40)
+            pad = pad_sprite(size, rng.randrange(360), dark, False)  # flowers are earned
             p.drawPixmap(cx + rng.randrange(-150, 150) - pad.width() // 2,
                          cy + rng.randrange(-90, 90) - pad.height() // 2, pad)
     p.restore()

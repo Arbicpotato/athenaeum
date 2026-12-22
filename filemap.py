@@ -17,6 +17,8 @@ from PySide6.QtWidgets import QFileSystemModel
 import backend
 import devtools
 import gitui
+import history
+import ports
 from cards import CardDeck
 from extras import Extras, Frame, folder_layout
 from fileops import BinButton, FileOps
@@ -389,10 +391,11 @@ def load_logo():
 class Koi:
     """The fish and their ripples. The body bends are drawn once and reused, which keeps motion cheap."""
     FRAMES, frames, art = 32, {}, None
+    LEAP = 36  # how many ticks one jump lasts
 
     def __init__(self):
         Koi.art = Koi.art or load_koi()
-        self.tick, self.ripples, self.lure = 0, [], None
+        self.tick, self.ripples, self.lure, self.jumped = 0, [], None, None
         self.life = Life()
         # each fish: x, y (fraction of the view), heading, speed
         self.fish = [[random.random(), random.random(), random.uniform(0, 6.3), random.uniform(0.7, 1.3)]
@@ -401,6 +404,25 @@ class Koi:
     def feed(self, x, y):
         self.lure = (x, y, self.tick)
         self.ripples.append(self.lure)
+
+    def react(self, event):
+        """Jump after a push, gather after a commit, scatter when something fails."""
+        if event == "push":
+            self.jumped = self.tick
+        elif event == "commit":
+            self.feed(0.5, 0.5)
+        else:
+            self.lure = None
+            for f in self.fish:
+                f[2] += math.pi
+                self.ripples.append((f[0], f[1], self.tick))
+
+    def leap(self, i):
+        """How far through its jump fish i is, 0 to 1, or None while it swims. They take turns."""
+        if self.jumped is None:
+            return None
+        age = self.tick - self.jumped - i * 9
+        return age / self.LEAP if 0 <= age <= self.LEAP else None
 
     def step(self, w, h):
         self.tick += 1
@@ -415,7 +437,8 @@ class Koi:
         for i, f in enumerate(self.fish):
             now, before = self.depth(i, self.tick), self.depth(i, self.tick - 1)
             crossed = (now < 0.35) != (before < 0.35)  # diving or surfacing
-            if crossed or (now < 0.1 and (self.tick + i * 23) % 90 == 0):
+            splash = self.jumped is not None and self.tick - self.jumped - i * 9 in (0, self.LEAP)
+            if splash or crossed or (now < 0.1 and (self.tick + i * 23) % 90 == 0):
                 self.ripples.append((f[0], f[1], self.tick))
         if self.tick % 45 == 0:  # something touches the surface
             self.ripples.append((random.random(), random.random(), self.tick))
@@ -426,7 +449,7 @@ class Koi:
         """Only these parts of a view change from one frame to the next."""
         area = self.life.region(w, h)
         for x, y, *_ in self.fish:
-            area += QRect(int(x * w) - 120, int(y * h) - 120, 240, 240)
+            area += QRect(int(x * w) - 130, int(y * h) - 230, 260, 360)  # room for a jump
         for x, y, _ in self.ripples:
             area += QRect(int(x * w) - 95, int(y * h) - 75, 190, 150)
         return area
@@ -448,9 +471,14 @@ class Koi:
         self.life.draw(p, area.width(), area.height(), dark)
         for i, (x, y, heading, speed) in enumerate(self.fish):
             p.save()
-            p.translate(x * area.width(), y * area.height())
+            jump = self.leap(i)
+            height = 0 if jump is None else math.sin(math.pi * jump)
+            p.translate(x * area.width(), y * area.height() - 90 * height)
             p.rotate(math.degrees(heading))
-            p.scale(0.8, 0.8)
+            if jump is not None:
+                p.rotate(math.degrees(0.5 * math.cos(math.pi * jump)) * (1 if math.cos(heading) < 0 else -1))
+                p.setOpacity(min(1.0, opacity + height))  # out of the water it shows clearly
+            p.scale(0.8 + 0.25 * height, 0.8 + 0.25 * height)
             body = self.bend(self.tick * 0.2 * speed + i)
             p.drawPixmap(QPointF(-body.width() / 2, -body.height() / 2), body)
             p.restore()
@@ -600,7 +628,8 @@ class Window(Extras, FileOps, QMainWindow):
         self.root, self.dark, self.boxes, self.links, self.stamp = None, False, {}, set(), None
         self.kind, self.key, self.history, self.ai, self.thinking = None, None, [], {}, False
         self.analysed, self.analysing = {}, set()
-        self.checking = False
+        self.checking, self.keeping = False, False
+        self.versions = DATA / ".athenaeum-history"
         self.database = DATA / ".filemap.db"
         self.store = backend.Store(self.database, DATA / ".filemap.json")
         self.saved, self.prefs = self.store.projects, self.store.settings
@@ -776,6 +805,9 @@ class Window(Extras, FileOps, QMainWindow):
         commit = QPushButton("Commit...")
         commit.clicked.connect(lambda: gitui.show(self))
         col.addWidget(commit)
+        apps = QPushButton("Running apps...")
+        apps.clicked.connect(lambda: ports.show(self))
+        col.addWidget(apps)
         self.folders_head = QLabel("Folders", objectName="head")
         col.addWidget(self.folders_head)
         self.folders = QListWidget()
@@ -806,6 +838,9 @@ class Window(Extras, FileOps, QMainWindow):
         self.stack.addWidget(projects_page)
         self.setCentralWidget(self.stack)
         QTimer(self, interval=3000, timeout=self.watch).start()
+        QTimer(self, interval=30000, timeout=self.keep_versions).start()
+        QTimer.singleShot(2000, self, self.keep_versions)
+        Life.fireflies = self.prefs.get("fireflies", True)
         for keys, fn in (("Ctrl+Shift+M", lambda: self.move_to(self.selection())),
                          ("F2", lambda: self.rename_one(self.selection())),
                          ("Ctrl+F", self.focus_search),
@@ -872,6 +907,8 @@ class Window(Extras, FileOps, QMainWindow):
             *self.file_commands(),
             *self.extra_commands(),
             ("Commit project changes", "", lambda: gitui.show(self)),
+            ("Running apps (dev server ports)", "", lambda: ports.show(self)),
+            ("Turn late-night fireflies " + ("off" if Life.fireflies else "on"), "", self.toggle_fireflies),
             ("Clone from GitHub", "", lambda: gitui.ask_clone(self)),
             ("Refresh", "F5", self.refresh_now),
             ("Open terminal here", "", lambda: self.in_folder(devtools.terminal)),
@@ -1078,10 +1115,86 @@ class Window(Extras, FileOps, QMainWindow):
         else:
             return
         self.add_file_actions(menu, paths)
+        if len(paths) == 1 and paths[0].is_file() and not history.has_git(paths[0]):
+            menu.addAction("Earlier versions...", lambda: self.show_versions(paths[0]))
         folder = (paths[0] if paths[0].is_dir() else paths[0].parent) if paths else self.current_folder()
         menu.addAction("Open terminal here", lambda: devtools.terminal(self, folder))
         menu.addAction("Open in VS Code", lambda: devtools.vscode(self, folder))
         menu.exec(pos)
+
+    # ---- version snapshots, running apps and the pond's reactions
+
+    def keep_versions(self):
+        """Copy changed files of projects without Git, on a background thread."""
+        if self.keeping:
+            return
+        self.keeping = True
+        keys = [(k, list(d.get("extra", []))) for k, d in self.saved.items()]
+        store = self.versions
+
+        def work():
+            for key, extra in keys:
+                found = [] if key.startswith(VIRTUAL) or history.has_git(key) else scan(key)
+                for f in found + backend.collect(extra):
+                    if not history.has_git(f):
+                        history.keep(store, f)
+
+        def done(result):
+            self.keeping = False
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Could not keep file versions: {result}")
+
+        in_background(self, work, done)
+
+    def show_versions(self, path):
+        history.keep(self.versions, path)
+        found = history.versions(self.versions, path)
+        if not found:
+            return self.statusBar().showMessage("No copies of this file: it is too large or not a text document.")
+        box = QDialog(self)
+        box.setWindowTitle(f"Earlier versions of {path.name}")
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.resize(900, 520)
+        col, row = QVBoxLayout(box), QSplitter()
+        times, view = QListWidget(), QPlainTextEdit(readOnly=True)
+        for stamp, copy in found:
+            item = QListWidgetItem(history.when(stamp), times)
+            item.setData(Qt.UserRole, copy)
+
+        def preview(item, _=None):
+            if item:
+                copy = item.data(Qt.UserRole)
+                text = backend.read_text(copy) if copy.suffix.lower() == ".docx" else \
+                    copy.read_bytes()[:100_000].decode("utf-8", "replace")
+                view.setPlainText(text)
+
+        def put_back():
+            item = times.currentItem()
+            try:
+                history.restore(self.versions, path, item.data(Qt.UserRole))
+            except OSError as e:
+                return QMessageBox.warning(box, "Could not restore", str(e))
+            box.accept()
+            self.statusBar().showMessage(f"Restored {path.name}. The version you replaced was saved too.")
+
+        times.currentItemChanged.connect(preview)
+        times.setCurrentRow(0)
+        row.addWidget(times)
+        row.addWidget(view)
+        row.setSizes([260, 640])
+        restore = QPushButton("Restore this version")
+        restore.clicked.connect(put_back)
+        col.addWidget(row, 1)
+        col.addWidget(restore)
+        box.show()
+
+    def cheer(self, event):
+        for view in (self.view, self.tree):
+            view.shoal.react(event)
+
+    def toggle_fireflies(self):
+        Life.fireflies = self.prefs["fireflies"] = not Life.fireflies
+        self.write()
 
     def missing_menu(self, path, pos):
         menu = QMenu(self)
@@ -1425,6 +1538,8 @@ class Window(Extras, FileOps, QMainWindow):
         menu.exec(where)
 
     def list_projects(self, overview=True):
+        Life.blooms = sum(list(d.get("status", {}).values()).count("Done") + (d.get("project_status") == "Done")
+                          for d in self.saved.values())
         item = self.projects.currentItem()
         chosen = item.data(Qt.UserRole) if item else None
         self.projects.clear()
