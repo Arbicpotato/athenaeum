@@ -6,7 +6,7 @@ CODE = set(".py .js .jsx .ts .tsx .html .css .scss .md .java .kt .cs .c .h .cpp 
            ".php .rb .swift .dart .vue .svelte .sql .sh .ps1 .psm1 .bat .json .yaml .yml .toml .xml".split())
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp"}
 CONFIG = {".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg"}
-SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
+SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target", ".next", ".nuxt"}
 INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin", "system volume information",
               # caches and app data: hundreds of thousands of files nobody searches for by name
               "appdata", ".cache", ".gradle", ".npm", ".nuget", ".cargo", ".rustup", "site-packages"}

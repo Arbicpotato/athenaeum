@@ -617,6 +617,7 @@ class Pond(QGraphicsView):
     def wheelEvent(self, e):
         k = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
         self.scale(k, k)
+        self.window().roam()
 
 
 class Window(Extras, FileOps, QMainWindow):
@@ -1698,6 +1699,7 @@ class Window(Extras, FileOps, QMainWindow):
                 self.scene.addItem(Line(self.boxes[a], self.boxes[b], (a, b) in manual, self,
                                         labels.get((a, b)), guesses.get((a, b))))
         self.scene.blockSignals(False)
+        self.roam()
         self.folders.clear()
         self.folders.addItems(sorted({self.rel(f.parent) + "/" for f in files
                                       if f.parent != self.root and self.root in f.parents}))
@@ -1824,6 +1826,16 @@ class Window(Extras, FileOps, QMainWindow):
         self.view.fitInView(area, Qt.KeepAspectRatio)
         if self.view.transform().m11() > 1:
             self.view.resetTransform()
+        self.roam()
+        self.view.centerOn(area.center())
+
+    def roam(self):
+        """Leave a screen's width of water around the map, so it can always be dragged."""
+        shown = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+        middle = shown.center()
+        w, h = shown.width(), shown.height()
+        self.view.setSceneRect(self.scene.itemsBoundingRect().adjusted(-w, -h, w, h))
+        self.view.centerOn(middle)
 
     def transition(self, change, area=None, shift=0):
         """Run change() and animate from how the area looked before to how it looks after."""
