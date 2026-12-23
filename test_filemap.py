@@ -298,21 +298,27 @@ def test_file_actions(tmp_path, monkeypatch):
 
     # delete, then undo brings it back
     win.delete([home / "a.txt", home / "box"])
+    assert wait(app, lambda: not win.jobs and win.history)  # deleting runs in the background
     assert not (home / "a.txt").exists() and not (home / "box").exists()
     win.undo()
+    assert wait(app, lambda: not win.jobs)
     assert (home / "a.txt").read_text() == "one" and (home / "box/b.txt").read_text() == "two"
 
-    # the home folder is refused
+    # the home folder is refused, and the refusal is shown
+    refused = []
+    monkeypatch.setattr(win, "problems", lambda title, failed, retry=None: refused.extend(p for p, _ in failed))
     win.delete([home])
-    assert home.is_dir()
+    assert wait(app, lambda: not win.jobs) and home.is_dir() and refused == [home]
 
-    # copy and paste never overwrites
+    # copy and paste never overwrites: it asks, and here the answer is "Keep both"
+    monkeypatch.setattr(win, "ask_conflict", lambda *a: ("keep", False))
     win.go(home / "dest")
     win.to_clipboard([home / "a.txt"], False)
     win.paste()
     assert wait(app, lambda: (home / "dest/a - Copy.txt").exists() and win.history)
     assert (home / "dest/a.txt").read_text() == "keep me"
     win.undo()
+    assert wait(app, lambda: not win.jobs)
     assert not (home / "dest/a - Copy.txt").exists() and (home / "a.txt").exists()
 
     # cut and paste moves; undo moves back
@@ -321,7 +327,7 @@ def test_file_actions(tmp_path, monkeypatch):
     assert wait(app, lambda: (home / "dest/box/b.txt").exists() and win.history)
     assert not (home / "box").exists()
     win.undo()
-    assert (home / "box/b.txt").exists()
+    assert wait(app, lambda: not win.jobs and (home / "box/b.txt").exists())
 
     # a folder cannot be pasted into itself
     with pytest.raises(OSError):
@@ -332,7 +338,8 @@ def test_file_actions(tmp_path, monkeypatch):
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("fresh", True))
     win.create(folder=True)
     assert (home / "fresh").is_dir()
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("a.txt", True))
+    replies = iter([("a.txt", True), ("", False)])  # refused, then the person gives up
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: next(replies))
     win.create(folder=False)
     assert (home / "a.txt").read_text() == "one"
 

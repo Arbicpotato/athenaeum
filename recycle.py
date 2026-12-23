@@ -59,20 +59,31 @@ def show(win):
     tree.setSelectionMode(QTreeWidget.ExtendedSelection)
     tree.setColumnWidth(0, 260)
     tree.setColumnWidth(1, 380)
-    for info, content, original, size, when in entries(root for _, root in win.drive_cache):
-        row = QTreeWidgetItem(tree, [original.name, str(original.parent), human(size),
-                                     time.strftime("%d %b %Y %H:%M", time.localtime(when))])
-        row.setData(0, Qt.UserRole, (str(info), str(content), str(original)))
+    def fill():
+        tree.clear()
+        for info, content, original, size, when in entries(root for _, root in win.drive_cache):
+            row = QTreeWidgetItem(tree, [original.name, str(original.parent), human(size),
+                                         time.strftime("%d %b %Y %H:%M", time.localtime(when))])
+            row.setData(0, Qt.UserRole, (str(info), str(content), str(original)))
 
     def put_back():
-        for row in tree.selectedItems():
-            info, content, original = map(Path, row.data(0, Qt.UserRole))
-            try:
-                restore(info, content, original)
-                row.setHidden(True)
-            except OSError as e:
-                win.report(original, e)
-        win.files_changed()
+        rows = [tuple(map(Path, r.data(0, Qt.UserRole))) for r in tree.selectedItems()]
+        if not rows:
+            return
+        infos = {content: info for info, content, _ in rows}
+
+        def finished(done, failed, skipped):
+            for content, _, _ in done:
+                try:
+                    infos[content].unlink()
+                except OSError:
+                    pass  # the list skips entries whose content has gone
+            win.files_changed()
+            if failed:
+                win.problems("Could not restore everything", [(job[1], e) for job, e in failed])
+
+        win.run_jobs([(content, original) for _, content, original in rows], True, "Restoring",
+                     finished, make_parents=True)
 
     def delete_forever():
         rows = [r for r in tree.selectedItems() if not r.isHidden()]
@@ -96,4 +107,7 @@ def show(win):
     col.addWidget(tree)
     col.addWidget(button)
     col.addWidget(forever)
+    fill()
+    win.bin_refresh = fill
+    box.destroyed.connect(lambda: setattr(win, "bin_refresh", None))
     box.show()

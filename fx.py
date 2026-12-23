@@ -484,16 +484,23 @@ def draw_lilies(p, dark):
 
 class Busy(Frost):
     """Stays in the top corner, counting the seconds, until the job it describes is over."""
-    def __init__(self, win, text):
+    def __init__(self, win, text, progress=None, cancel=None):
         super().__init__(win)
         col = QVBoxLayout(self)
         label = QLabel()
         col.addWidget(label)
         self.seconds = -1
+        if cancel is not None:
+            button = QPushButton("Cancel")
+            button.clicked.connect(lambda: (cancel.set(), button.setEnabled(False)))
+            col.addWidget(button)
 
         def count():
             self.seconds += 1
-            label.setText(f"<b>{text}</b><br>{self.seconds} s. You can keep working.")
+            part = ""
+            if progress and progress.get("total"):
+                part = f"{min(100, 100 * progress['done'] // progress['total'])}% of {progress['name']}<br>"
+            label.setText(f"<b>{text}</b><br>{part}{self.seconds} s. You can keep working.")
             self.adjustSize()
 
         count()

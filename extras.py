@@ -4,6 +4,7 @@ from pathlib import Path
 
 import gitui
 
+from shiboken6 import isValid
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QGraphicsRectItem, QGraphicsSimpleTextItem, QInputDialog, QLabel, QPlainTextEdit,
@@ -130,10 +131,17 @@ class Workspaces:
 
     def clear_workspace(self):
         saved = self.workspace()
-        if saved is not None:
+        if saved:
+            before = list(saved)
             saved.clear()
             self.write()
-            self.statusBar().showMessage("Workspace cleared.")
+
+            def undo(finish):
+                saved[:0] = [x for x in before if x not in saved]
+                self.write()
+                finish(True)
+
+            self.undoable("Workspace cleared.", undo)
 
     def space_map(self):
         root = self.scan_root()
@@ -252,10 +260,12 @@ class Extras(Workspaces):
 
             def remove():
                 chosen = [i for i in tree.selectedItems() if i.data(0, Qt.UserRole)]
-                self.delete([Path(i.data(0, Qt.UserRole)) for i in chosen])
-                for i in chosen:
-                    if not os.path.lexists(i.data(0, Qt.UserRole)):
-                        i.setHidden(True)
+                def hide():
+                    for i in chosen:
+                        if isValid(tree) and not os.path.lexists(i.data(0, Qt.UserRole)):
+                            i.setHidden(True)
+
+                self.delete([Path(i.data(0, Qt.UserRole)) for i in chosen], hide)
 
             delete.clicked.connect(remove)
             col.addWidget(tree)

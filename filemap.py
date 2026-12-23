@@ -4,7 +4,7 @@ Needs backend.py and panels.py beside this file.
 Data: ~/.filemap.db (projects, notes, settings) and ~/.filemap-index.db (search; safe to delete).
 Optional AI suggestions: install Ollama, then: ollama pull nomic-embed-text
 """
-import base64, math, os, random, sys, tempfile
+import base64, copy, math, os, random, sys, tempfile
 from pathlib import Path
 
 from shiboken6 import isValid
@@ -649,6 +649,7 @@ class Window(Extras, FileOps, QMainWindow):
         self.kind, self.key, self.history, self.ai, self.thinking = None, None, [], {}, False
         self.analysed, self.analysing = {}, set()
         self.checking, self.keeping = False, False
+        self.jobs, self.closing, self.bin_refresh = {}, False, None  # running file jobs: {cancel: paths}
         self.versions = DATA / ".athenaeum-history"
         self.database = DATA / ".filemap.db"
         self.store = backend.Store(self.database, DATA / ".filemap.json")
@@ -763,7 +764,7 @@ class Window(Extras, FileOps, QMainWindow):
         column.addWidget(self.project_views)
         self.tabs.addTab(page, "Projects")
         self.tabs.addTab(side, "Side-by-Side")
-        self.renamer = RenamePanel(lambda: list(self.boxes), self.apply_names, self.undo, self.rel)
+        self.renamer = RenamePanel(lambda: list(self.boxes), self.apply_names, self.undo_rename, self.rel)
         self.tabs.addTab(self.renamer, "Bulk Rename")
         page = QWidget()
         row = QHBoxLayout(page)
@@ -1258,7 +1259,8 @@ class Window(Extras, FileOps, QMainWindow):
             self.forget(path)
 
     def forget(self, path):
-        d, p = self.data(), str(path)
+        d, p, key = self.data(), str(path), self.key
+        before = copy.deepcopy(d)
         for name in ("status", "notes", "pos"):
             d[name].pop(p, None)
         for name in ("links", "removed", "rejected", "labels"):
@@ -1266,6 +1268,7 @@ class Window(Extras, FileOps, QMainWindow):
         d["extra"] = [x for x in d["extra"] if x != p]
         self.boxes.pop(path, None)
         self.changed()
+        self.undo_project(f"Forgot {path.name}", key, before)
 
     def customise_menu(self):
         editor = MenuEditor(self, self.prefs.get("menu", MENU_DEFAULT))
@@ -1278,28 +1281,35 @@ class Window(Extras, FileOps, QMainWindow):
             return self.statusBar().showMessage("Select a file first.")
         dialog = MoveDialog(self, paths, self.prefs.get("recent", []), paths[0].parent)
         if dialog.exec() and dialog.folder():
-            self.perform_move(paths, Path(dialog.folder()).expanduser())
+            self.perform_move(paths, self.destination(dialog.folder(), paths))
 
-    def perform_move(self, paths, folder):
+    def destination(self, text, paths):
+        """A typed folder. A relative one starts where the files are, not where the app was started."""
+        return Path(os.path.normpath(paths[0].parent / Path(text).expanduser()))
+
+    def perform_move(self, paths, folder, then=None):
         if folder.is_dir():
             recent = [str(folder)] + [r for r in self.prefs.get("recent", []) if r != str(folder)]
             self.prefs["recent"] = recent[:8]
-        self.transfer(paths, folder, True)  # background thread, with undo
+        self.transfer(paths, folder, True, then=then)  # background thread, with undo
 
     def rename_one(self, paths):
         if len(paths) != 1 or not paths[0].exists():
             return self.statusBar().showMessage("Select one file to rename.")
         old = paths[0]
-        name, ok = QInputDialog.getText(self, "Rename", "New name", text=old.name)
-        name = name.strip()
-        if not ok or not name or name == old.name:
-            return
-        if backend.BAD_NAME.search(name) or not name.strip("."):
-            return self.statusBar().showMessage("That name has characters Windows does not allow.")
-        new = old.with_name(name)
-        if new.exists() and os.path.normcase(new) != os.path.normcase(old):
-            return self.statusBar().showMessage("Not renamed: that name already exists.")
-        self.apply_names([(old, new)])
+        name = old.name
+        while True:  # a refused name comes back to be corrected
+            name, ok = QInputDialog.getText(self, "Rename", "New name", text=name)
+            name = name.strip()
+            if not ok or not name or name == old.name:
+                return
+            new = old.with_name(name)
+            if backend.BAD_NAME.search(name) or not name.strip("."):
+                self.problems("Not renamed", [(old, f"Windows does not allow the name {name}")])
+            elif new.exists() and os.path.normcase(new) != os.path.normcase(old):
+                self.problems("Not renamed", [(old, f"the name {name} is already taken")])
+            else:
+                return self.apply_names([(old, new)])
 
     def bulk_dialog(self, paths):
         dialog = QDialog(self)
@@ -1311,29 +1321,49 @@ class Window(Extras, FileOps, QMainWindow):
             self.apply_names(pairs)
             dialog.accept()
 
-        QVBoxLayout(dialog).addWidget(RenamePanel(lambda: files, apply, self.undo, lambda p: p.name))
+        QVBoxLayout(dialog).addWidget(RenamePanel(lambda: files, apply, self.undo_rename, lambda p: p.name))
         dialog.exec()
 
     def apply_names(self, pairs, remember=True):
+        if self.in_use([p for pair in pairs for p in pair]):
+            return []
         self.save()
         done, errors = backend.apply_rename(pairs)
         if done and remember:
             self.history.append(done)
+        for old, new in done:  # shortcut: walks a renamed folder on the screen thread; move to a job if it lags
+            history.moved(self.versions, old, new)
         self.paths_changed(done)
         if done and remember:
             Toast(self, f"Renamed {len(done)} file(s)", self.undo)
         if errors:
-            self.report(*errors[0])
+            self.problems("Could not rename everything", errors)
         return done
 
     def undo(self):
+        if self.jobs:
+            return self.statusBar().showMessage("Wait for the current file job to finish, then undo.")
         if not self.history:
             return self.statusBar().showMessage("Nothing to undo.")
-        last = self.history.pop()
+        last = self.history[-1]
         if callable(last):  # delete, paste, new item: these know how to reverse themselves
-            self.history.append(last)
             return last()
-        self.apply_names([(b, a) for a, b in last], remember=False)
+        self.undo_names(self.history.pop())
+
+    def undo_rename(self):
+        """The Bulk Rename button: the latest rename, even if other things happened since."""
+        if self.jobs:
+            return self.statusBar().showMessage("Wait for the current file job to finish, then undo.")
+        for i in reversed(range(len(self.history))):
+            if not callable(self.history[i]):
+                return self.undo_names(self.history.pop(i))
+        self.statusBar().showMessage("No rename to undo.")
+
+    def undo_names(self, pairs):
+        done = self.apply_names([(b, a) for a, b in pairs], remember=False)
+        left = [(a, b) for a, b in pairs if (b, a) not in done]
+        if left and not self.undo_blocked():
+            self.history.append(left)
 
     def paths_changed(self, pairs):
         """After a move or rename: carry notes, lines, projects, open tabs and the search index along."""
@@ -1346,6 +1376,13 @@ class Window(Extras, FileOps, QMainWindow):
             backend.remap(holder, old, new)
             backend.remap(dict(enumerate(tabs)), old, new)
             self.finder.index.moved(old, new)
+        follow = [{"extra": [str(p)], "virtual": True} for p in (self.folder, *self.visited, *self.ahead)]
+        for old, new in pairs:
+            backend.remap(dict(enumerate(follow)), old, new)
+        folder, *past = [Path(d["extra"][0]) for d in follow]
+        self.visited, self.ahead = past[:len(self.visited)], past[len(self.visited):]
+        if folder != self.folder:
+            self.go(folder, remember=False)
         for i, tab in enumerate(tabs):
             key = tab["extra"][0]
             self.open_tabs.setTabData(i, key)
@@ -1360,13 +1397,8 @@ class Window(Extras, FileOps, QMainWindow):
         self.finder.run()
 
     def report(self, path, error):
-        """Explain a failed move or rename, naming the app that holds the file when Windows can."""
-        holders = backend.lockers(path) if Path(path).is_file() else None
-        if holders:
-            names = ", ".join(f"{name} (process {pid})" for name, pid in holders)
-            QMessageBox.warning(self, "File in use", f"{Path(path).name} is open in: {names}. Close it and try again.")
-        else:
-            self.statusBar().showMessage(f"Could not change {Path(path).name}: {error}")
+        """Explain a failed change, naming the app that holds the file when Windows can."""
+        self.problems("Could not change this item", [(path, error)])
 
     def who_locks(self, path):
         holders = backend.lockers(path)
@@ -1441,6 +1473,7 @@ class Window(Extras, FileOps, QMainWindow):
         self.save()
         gone = {str(p) for p in paths}
         d = self.saved[key]
+        before = copy.deepcopy(d)
         d["extra"] = [p for p in d.get("extra", []) if p not in gone]
         for name in ("status", "notes", "pos"):
             for p in gone & set(d.get(name, {})):
@@ -1453,6 +1486,21 @@ class Window(Extras, FileOps, QMainWindow):
             self.root = self.root_of(key)
             self.refresh(force=True)
         self.list_projects()
+        self.undo_project(f"Removed {len(paths)} item(s) from {project_name(key)}", key, before)
+
+    def undo_project(self, message, key, before):
+        """Offer to put a project's saved data back as it was."""
+        def undo(finish):
+            self.saved[key] = before
+            if key == self.key:
+                self.boxes, self.stamp, self.root = {}, None, self.root_of(key)
+            self.write()
+            if key == self.key:
+                self.refresh(force=True)
+            self.list_projects()
+            finish(True)
+
+        self.undoable(message, undo)
 
     def root_of(self, key):
         if not key.startswith(VIRTUAL):
@@ -1513,13 +1561,8 @@ class Window(Extras, FileOps, QMainWindow):
         self.write()
         self.list_projects()
 
-        def restore():
-            self.saved[key] = data
-            self.write()
-            self.list_projects()
-
         if data is not None:
-            Toast(self, f"Removed {project_name(key)}. Files on disk are untouched.", restore)
+            self.undo_project(f"Removed {project_name(key)}. Files on disk are untouched.", key, data)
 
     def set_project_status(self, key, value):
         self.saved[key]["project_status"] = value
@@ -1881,10 +1924,23 @@ class Window(Extras, FileOps, QMainWindow):
 
     def arrange(self):
         if self.key:
+            self.save()
+            key, before = self.key, dict(self.data()["pos"])
             self.data()["pos"].clear()
             self.boxes = {}
             self.refresh(force=True)
             self.fit()
+
+            def undo(finish):
+                if key in self.saved:
+                    self.saved[key]["pos"] = before
+                    if key == self.key:
+                        self.boxes, self.stamp = {}, None
+                        self.refresh(force=True)
+                    self.write()
+                finish(True)
+
+            self.undoable("Rearranged the map", undo)
 
     def fit(self):
         area = self.scene.itemsBoundingRect().adjusted(-40, -80, 40, 30)
@@ -2028,10 +2084,11 @@ class Window(Extras, FileOps, QMainWindow):
         if not paths:
             return self.statusBar().showMessage("Select a file on the left first.")
         where = right.currentIndex() if right.currentIndex().isValid() else right.rootIndex()
-        folder = Path(self.dest.text() or rm.filePath(where))
-        if not self.dest.text() and not folder.is_dir():
+        typed = self.dest.text().strip()
+        folder = self.destination(typed, paths) if typed else Path(rm.filePath(where))
+        if not typed and not folder.is_dir():
             folder = folder.parent
-        self.perform_move(paths, folder)
+        self.perform_move(paths, folder, then=self.dest.clear)  # an old path must not catch the next move
 
     def open_file(self, path):
         # Opening a script with its default app would run it, so code opens in Notepad.
@@ -2041,6 +2098,17 @@ class Window(Extras, FileOps, QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def closeEvent(self, e):
+        if self.jobs:
+            if self.closing or QMessageBox.question(
+                    self, "Files are still being worked on",
+                    "Cancel the running job and close? Items already finished stay where they are.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return e.ignore()
+            self.closing = True  # closes by itself once the job has tidied up
+            for cancel in self.jobs:
+                cancel.set()
+            if self.jobs:  # it may have finished while the question was open
+                return e.ignore()
         self.scene.blockSignals(True)
         self.finder.stop.set()
         for job in list(JOBS):

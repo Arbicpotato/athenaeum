@@ -23,6 +23,25 @@ def versions(store, path):
     return [(ns / 1e9, f) for ns, f in sorted(found, reverse=True)]
 
 
+def moved(store, old, new):
+    """Carry saved versions along when a file, or a folder of files, is moved or renamed."""
+    if not Path(store).is_dir():
+        return
+    new = Path(new)
+    for f in [new, *(Path(d, n) for d, _, names in os.walk(new) for n in names)]:
+        was = _box(store, old if f == new else Path(old) / f.relative_to(new))
+        box = _box(store, f)
+        if was == box or not was.is_dir():
+            continue
+        try:
+            box.mkdir(exist_ok=True)
+            for copy in was.iterdir():
+                os.replace(copy, box / copy.name)
+            was.rmdir()
+        except OSError:
+            continue  # the copies stay in the store either way
+
+
 def keep(store, path):
     """Save the file as it is now. True when a copy of its current contents exists."""
     path = Path(path)

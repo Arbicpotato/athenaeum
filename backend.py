@@ -1,5 +1,5 @@
 """Everything that is not a widget: links, database, file index, renaming, locks, local AI."""
-import ctypes, difflib, json, math, os, re, shutil, sqlite3, sys, time, urllib.error, urllib.request, uuid, zipfile
+import ctypes, difflib, errno, json, math, os, re, shutil, sqlite3, stat, sys, time, urllib.error, urllib.request, uuid, zipfile
 from pathlib import Path
 
 CODE = set(".py .js .jsx .ts .tsx .html .css .scss .md .java .kt .cs .c .h .cpp .hpp .go .rs "
@@ -13,7 +13,8 @@ INDEX_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.
 LIMIT = 1000  # shortcut: the map is built on the UI thread; collapse folders if this gets slow
 SHARED = ".athenaeum.json"  # line edits kept in the project, so they can be committed
 EDITS = ("links", "removed", "rejected", "labels")
-BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# characters, device names and endings that Windows refuses or silently changes
+BAD_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])( *\..*)?$', re.I)
 
 
 # ---------------------------------------------------------------- scanning and links
@@ -506,7 +507,13 @@ def remap(saved, old, new):
         d = saved[key]
         for name in ("status", "notes", "pos"):
             if name in d:
-                d[name] = {move(k): v for k, v in d[name].items()}
+                moved = {}
+                for k, v in d[name].items():
+                    target = move(k)
+                    if name == "notes" and target in moved and v.strip():  # a replaced file's note is kept too
+                        v = f"{moved[target]}\n{v}" if target != k else f"{v}\n{moved[target]}"
+                    moved[target] = v
+                d[name] = moved
         for name in ("links", "removed", "rejected"):
             if name in d:
                 d[name] = [[move(x) for x in pair] for pair in d[name]]
@@ -630,6 +637,30 @@ class Index:
             sql += " WHERE " + " AND ".join(where)
         return self.db.execute(sql + " ORDER BY mtime DESC LIMIT ?", args + [limit]).fetchall()
 
+    def forget(self, path):
+        with self.db:
+            self.db.execute("DELETE FROM files WHERE path = ? OR path LIKE ? ESCAPE '!'",
+                            (str(path), _like(str(path) + os.sep) + "%"))
+
+    def add(self, path):
+        """Put one new item, and what is inside it, into the index."""
+        path, rows = str(path), []
+        found = [path]
+        for d, dirs, names in os.walk(path):
+            dirs[:] = [n for n in dirs if n.lower() not in INDEX_SKIP]
+            found += [os.path.join(d, n) for n in dirs + names]
+        for p in found:
+            try:
+                info = os.lstat(p)
+                p.encode("utf-8")
+            except (OSError, UnicodeError):
+                continue
+            folder, name = stat.S_ISDIR(info.st_mode), os.path.basename(p)
+            rows.append((p, name.casefold(), os.path.splitext(name)[1].lower(),
+                         0 if folder else info.st_size, info.st_mtime, int(folder), time.time_ns()))
+        with self.db:
+            self.db.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?)", rows)
+
     def moved(self, old, new):
         old, new = str(old), str(new)
         with self.db:
@@ -642,6 +673,7 @@ class Index:
                     name, ext = os.path.basename(new).casefold(), os.path.splitext(new)[1].lower()
                 self.db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?)",
                                 (target, name, ext, size, mtime, folder, seen))
+        return len(rows)
 
 
 def _like(s):
@@ -712,6 +744,9 @@ def apply_rename(pairs):
     """Rename through temporary names so 1->2, 2->3 works. Returns (done, errors)."""
     staged, done, errors = [], [], []
     for a, b in pairs:
+        if protected(a):
+            errors.append((a, OSError("Your home folder, the folders above it and whole drives are protected.")))
+            continue
         temp = a.with_name(f".renaming-{uuid.uuid4().hex[:8]}-{len(staged)}")
         try:
             a.rename(temp)
@@ -735,17 +770,161 @@ def apply_rename(pairs):
     return done, errors
 
 
-def move(source, folder):
-    """Move into folder without overwriting. Returns the new path or raises OSError."""
-    source, folder = Path(source), Path(folder)
-    target = folder / source.name
+class Cancelled(Exception):
+    """The person stopped a transfer."""
+
+
+def protected(path):
+    """Home, every folder above it, and drive roots."""
+    path, home = Path(path), Path.home()
+    return path.parent == path or path == home or path in home.parents
+
+
+def free_name(folder, source, name=None):
+    """'a.txt', then 'a - Copy.txt', 'a - Copy (2).txt': never overwrite."""
+    name = name or source.name
+    stem, ext = (name, "") if source.is_dir() else os.path.splitext(name)
+    target, n = folder / name, 1
+    while os.path.lexists(target):
+        target = folder / f"{stem} - Copy{f' ({n})' if n > 1 else ''}{ext}"
+        n += 1
+    return target
+
+
+def remove(path):
+    """Delete for good. Only for our own temporary copies and for sources already copied elsewhere."""
+    def writable(function, failed, _):  # Windows will not delete read-only files
+        if os.path.islink(failed):
+            raise
+        os.chmod(failed, stat.S_IWRITE | stat.S_IREAD)
+        function(failed)
+
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, onerror=writable)
+    elif os.path.lexists(path):
+        try:
+            os.remove(path)
+        except PermissionError:
+            writable(os.remove, path, None)
+
+
+def _temp(folder):
+    return folder / f".athenaeum-part-{uuid.uuid4().hex[:8]}"
+
+
+def _duplicate(source, target, keep_link, step):
+    """Copy a file or folder, calling step(bytes) as it goes."""
+    def one(a, b):
+        if os.path.islink(a):
+            os.symlink(os.readlink(a), b)
+            return
+        if not stat.S_ISREG(os.stat(a).st_mode):
+            raise OSError(f"{os.path.basename(a)} is not an ordinary file.")
+        with open(a, "rb") as src, open(b, "xb") as dst:
+            while chunk := src.read(1 << 20):
+                step(len(chunk))
+                dst.write(chunk)
+        shutil.copystat(a, b)
+
+    if os.path.isdir(source) and not (keep_link and os.path.islink(source)):
+        shutil.copytree(source, target, symlinks=True, copy_function=one)
+    else:
+        one(source, target)
+
+
+def place(source, target, move, replace=None, progress=None, cancel=None):
+    """Move or copy source to exactly target.
+
+    The item is first built under a temporary name, so a failure leaves no half file and
+    leaves whatever is at target alone. replace(target) must put the old item somewhere
+    recoverable and return where ('' if unknown); without it an existing target is refused.
+    Returns (where the old item went or None, warning or None)."""
+    source, target = Path(source), Path(target)
+    folder = target.parent
     if not folder.is_dir():
         raise OSError("That destination folder does not exist.")
-    if target.exists():
-        raise OSError(f"{source.name} already exists there.")
-    if source.is_dir() and (folder.resolve() == source.resolve() or source.resolve() in folder.resolve().parents):
-        raise OSError("A folder cannot be moved into itself.")
-    shutil.move(str(source), str(target))
+    if not os.path.lexists(source):
+        raise OSError("That file is no longer there.")
+    if move and protected(source):
+        raise OSError("Your home folder, the folders above it and whole drives are protected.")
+    real, into = source.resolve(), folder.resolve()
+    if source.is_dir() and not source.is_symlink() and (into == real or real in into.parents):
+        raise OSError(f"A folder cannot be {'moved' if move else 'copied'} into itself.")
+    if os.path.lexists(target):
+        if replace is None:
+            raise OSError(f"{target.name} already exists there.")
+        if protected(target) or target.resolve() == real or target.resolve() in real.parents:
+            raise OSError("That would replace a protected folder, or the folder the item is in.")
+
+    stage, aside, binned, renamed = _temp(folder), None, None, False
+
+    def step(amount):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled
+        if progress is not None:
+            progress["done"] += amount
+
+    try:
+        step(0)
+        if move:
+            try:
+                os.rename(source, stage)  # same drive: instant, and all or nothing
+                renamed = True
+            except OSError as e:
+                if e.errno != errno.EXDEV:  # in use or no permission: change nothing
+                    raise
+        if not renamed:
+            size = folder_size(source) if source.is_dir() else os.lstat(source).st_size
+            if progress is not None:
+                progress.update(done=0, total=size, name=source.name)
+            if size > shutil.disk_usage(folder).free:
+                raise OSError(f"Not enough free space: {human(size)} is needed.")
+            _duplicate(source, stage, move, step)
+            if move:  # prove the original can be taken away before anything else changes
+                aside = _temp(source.parent)
+                try:
+                    os.rename(source, aside)
+                except OSError as e:
+                    aside = None
+                    raise OSError(f"The original is in use or protected, so nothing was moved. {e}") from e
+        if os.path.lexists(target):
+            if replace is None:
+                raise OSError(f"{target.name} already exists there.")
+            binned = replace(target)
+        os.rename(stage, target)
+    except BaseException as e:
+        lost = []
+        try:
+            if binned and not os.path.lexists(target):
+                shutil.move(binned, str(target))
+        except OSError:
+            lost.append(f"The replaced item is in the Recycle Bin.")
+        try:
+            if renamed:
+                os.rename(stage, source)
+            else:
+                remove(stage)
+            if aside:
+                os.rename(aside, source)
+        except OSError:
+            lost.append(f"Check {stage if renamed else aside or stage}.")
+        if lost:
+            raise OSError(f"{e} {' '.join(lost)}") from e
+        raise
+    if aside:
+        try:
+            remove(aside)
+        except OSError as e:
+            return binned, f"Moved, but part of the original could not be deleted and is in {aside}: {e}"
+    return binned, None
+
+
+def move(source, folder):
+    """Move into folder without overwriting. Returns the new path or raises OSError."""
+    target = Path(folder) / Path(source).name
+    _, warning = place(source, target, True)
+    if warning:
+        raise OSError(warning)
     return target
 
 

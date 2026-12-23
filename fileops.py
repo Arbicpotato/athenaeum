@@ -1,18 +1,29 @@
 """Everyday file actions: delete to the Recycle Bin, cut/copy/paste, new items, drag and drop, drives."""
-import os, shutil, struct, sys
+import copy as copying, os, shutil, struct, sys, threading
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QFile, QMimeData, QObject, QPoint, QStorageInfo, Qt, QTimer, QUrl
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QInputDialog, QListWidget, QListWidgetItem, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QInputDialog, QListWidget, QListWidgetItem, QMessageBox, QPushButton
 
 import backend
+import history
 import recycle
 from band import Band
 from fx import Busy, Toast
 from panels import in_background
 
 CUT = 'application/x-qt-windows-mime;value="Preferred DropEffect"'  # how Explorer marks cut files
+QUEUE = threading.Lock()  # one file job at a time, so two can never fight over a name
+
+
+def _com():
+    if sys.platform == "win32":  # the Recycle Bin needs COM on a background thread
+        __import__("ctypes").windll.ole32.CoInitializeEx(None, 2)
+
+
+def _overlap(a, b):
+    return a == b or a in b.parents or b in a.parents
 
 
 def trash(path):
@@ -24,37 +35,11 @@ def trash(path):
     return "" if Path(now) == Path(path) else now
 
 
-def free_name(folder, source):
-    """'a.txt', then 'a - Copy.txt', 'a - Copy (2).txt': never overwrite."""
-    stem, ext = (source.name, "") if source.is_dir() else (source.stem, source.suffix)
-    target, n = folder / source.name, 1
-    while os.path.lexists(target):
-        target = folder / f"{stem} - Copy{f' ({n})' if n > 1 else ''}{ext}"
-        n += 1
-    return target
-
-
 def copy(source, folder):
     """Copy into folder under a free name. Returns the new path."""
     source, folder = Path(source), Path(folder)
-    if not folder.is_dir():
-        raise OSError("That destination folder does not exist.")
-    if source.is_dir() and (folder.resolve() == source.resolve() or source.resolve() in folder.resolve().parents):
-        raise OSError("A folder cannot be copied into itself.")
-    if not os.path.lexists(source):
-        raise OSError("That file is no longer there.")
-    target = free_name(folder, source)
-    try:
-        if source.is_dir():
-            shutil.copytree(source, target, symlinks=True)
-        else:
-            shutil.copy2(source, target, follow_symlinks=False)
-    except OSError:  # leave no half copy behind; target did not exist before this call
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target, ignore_errors=True)
-        elif os.path.lexists(target):
-            target.unlink()
-        raise
+    target = backend.free_name(folder, source)
+    backend.place(source, target, False)
     return target
 
 
@@ -214,9 +199,12 @@ class FileOps:
         if paths:
             menu.addAction("Cut\tCtrl+X", lambda: self.to_clipboard(paths, True))
             menu.addAction("Copy\tCtrl+C", lambda: self.to_clipboard(paths, False))
-        if self.current_folder():
-            paste = menu.addAction("Paste\tCtrl+V", self.paste)
+        into = paths[0] if len(paths) == 1 and paths[0].is_dir() else None
+        if into or self.current_folder():
+            paste = menu.addAction(f"Paste into {into.name}".replace("&", "&&") if into else "Paste\tCtrl+V",
+                                   lambda: self.paste(into))
             paste.setEnabled(bool(local_paths(QApplication.clipboard().mimeData())))
+        if self.current_folder():
             menu.addAction("New folder\tCtrl+Shift+N", lambda: self.create(folder=True))
             menu.addAction("New file", lambda: self.create(folder=False))
         if paths:
@@ -234,49 +222,265 @@ class FileOps:
         return None
 
     def undoable(self, message, undo):
+        """undo(finish) reverses the action, then calls finish(True), or finish(False) to stay undoable."""
         def once():
-            if once in self.history:
-                self.history.remove(once)
-                undo()
+            if once not in self.history:
+                return
+            if self.jobs:
+                return self.statusBar().showMessage("Wait for the current file job to finish, then undo.")
+            self.history.remove(once)
+
+            def finish(done):
+                if not done:
+                    self.history.append(once)
                 self.files_changed()
+
+            undo(finish)
 
         self.history.append(once)
         Toast(self, message, once)
 
     def files_changed(self):
+        self.leave_missing_folder()
+        if self.finder.active():
+            self.finder.run()
+        if self.bin_refresh:
+            self.bin_refresh()
         if self.key:
             self.stamp = None
             self.refresh(force=True)
 
-    def delete(self, paths):
+    def leave_missing_folder(self):
+        """The open folder was deleted or moved away: show the nearest one that is left."""
+        folder = getattr(self, "folder", None)
+        if folder and not folder.is_dir():
+            self.go(next((p for p in folder.parents if p.is_dir()), Path.home()), remember=False)
+
+    # ---- questions and problems
+
+    def dialog_parent(self):
+        return QApplication.activeWindow() or self
+
+    def problems(self, title, failed, retry=None):
+        """Every failure in one box, so none slips past in the status bar."""
+        lines = []
+        for path, error in failed[:12]:
+            holders = backend.lockers(path) if Path(path).is_file() else None
+            if holders:
+                error = "open in " + ", ".join(f"{name} (process {pid})" for name, pid in holders)
+            lines.append(f"{Path(path).name}: {error}")
+        if len(failed) > 12:
+            lines.append(f"...and {len(failed) - 12} more.")
+        box = QMessageBox(QMessageBox.Warning, title, "\n\n".join(lines), parent=self.dialog_parent())
+        box.setTextFormat(Qt.PlainText)
+        again = box.addButton("Retry", QMessageBox.AcceptRole) if retry else None
+        box.addButton("Skip" if retry else "Close", QMessageBox.RejectRole)
+        box.exec()
+        if again and box.clickedButton() == again:
+            retry()
+
+    def undo_blocked(self):
+        """True to give up on an undo that did not work; otherwise it is kept for another try."""
+        return QMessageBox.question(
+            self.dialog_parent(), "Undo not finished", "Keep this step so you can try Undo again?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.No
+
+    def ask_conflict(self, source, target, several):
+        """('replace', 'keep', 'skip' or 'cancel', apply to all the rest)."""
+        kind = "folder" if target.is_dir() else "file"
+        text = f"{target.parent} already has a {kind} named {target.name}."
+        if kind == "folder":
+            text += "\n\nReplace sends that whole folder to the Recycle Bin. The contents are not merged."
+        else:
+            text += "\n\nReplace sends the existing file to the Recycle Bin."
+        box = QMessageBox(QMessageBox.Question, "Name already taken", text, parent=self.dialog_parent())
+        box.setTextFormat(Qt.PlainText)
+        buttons = {box.addButton(label, role): choice for label, role, choice in (
+            ("Replace", QMessageBox.DestructiveRole, "replace"), ("Keep both", QMessageBox.AcceptRole, "keep"),
+            ("Skip", QMessageBox.ActionRole, "skip"), ("Cancel", QMessageBox.RejectRole, "cancel"))}
+        for button, choice in buttons.items():
+            if choice == "skip":
+                box.setDefaultButton(button)
+            if choice == "cancel":
+                box.setEscapeButton(button)
+        every = QCheckBox("Do this for all remaining conflicts")
+        if several:
+            box.setCheckBox(every)
+        box.exec()
+        return buttons.get(box.clickedButton(), "cancel"), every.isChecked()
+
+    # ---- the background jobs
+
+    def in_use(self, paths):
+        if any(_overlap(Path(p), busy) for p in paths for job in self.jobs.values() for busy in job):
+            self.statusBar().showMessage("Those files are part of a job that is still running.", 6000)
+            return True
+        return False
+
+    def background(self, title, paths, work, finished, progress=None):
+        """Run work(cancel) off the screen thread, with a box that shows progress and can cancel."""
+        cancel = threading.Event()
+        busy = Busy(self, title, progress, cancel)
+        self.jobs[cancel] = [Path(p) for p in paths]
+
+        def queued():
+            with QUEUE:
+                _com()
+                return work(cancel)
+
+        def done(result):
+            busy.finish()
+            del self.jobs[cancel]
+            if isinstance(result, Exception):
+                self.problems("That did not work", [(Path(paths[0]), result)])
+            else:
+                finished(result)
+            if self.closing and not self.jobs:
+                self.close()
+
+        in_background(self, queued, done)
+
+    def plan(self, jobs, move):
+        """Ask about taken names before anything changes. None means the person cancelled."""
+        planned, skipped, taken, leaving, rest = [], [], set(), set(), None
+        for n, (source, target) in enumerate(jobs):
+            if source == target and move:
+                continue
+            action = "new"
+            if source == target:
+                action = "keep"  # pasting beside the original
+            elif target in taken or os.path.lexists(target) and target not in leaving:
+                action = rest
+                if not action:
+                    action, every = self.ask_conflict(source, target, len(jobs) - n > 1)
+                    rest = action if every else None
+                if action == "cancel":
+                    return None
+            if action == "skip":
+                skipped.append((source, target))
+                continue
+            planned.append((source, target, action))
+            if move:  # its old name is free for the jobs that follow
+                taken.discard(source)
+                leaving.add(source)
+            taken.add(target)
+            leaving.discard(target)
+        return planned, skipped
+
+    def run_jobs(self, jobs, move, title, finished, make_parents=False):
+        """finished(done [(source, target, binned)], failed [(job, error)], skipped [job])."""
+        if self.in_use([p for job in jobs for p in job]):
+            return False
+        answer = self.plan(jobs, move)
+        if answer is None:
+            return False
+        planned, skipped = answer
+        if not planned:
+            finished([], [], skipped)
+            return True
+        progress, database = {"done": 0, "total": 0, "name": ""}, self.finder.database
+        versions = self.versions
+
+        def work(cancel):
+            done, failed, index = [], [], backend.Index(database)
+            for source, target, action in planned:
+                if cancel.is_set():
+                    skipped.append((source, target))
+                    continue
+                try:
+                    if make_parents:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                    if action == "keep":
+                        target = backend.free_name(target.parent, source, target.name)
+                    binned, warning = backend.place(source, target, move, trash if action == "replace" else None,
+                                                    progress, cancel)
+                except backend.Cancelled:
+                    skipped.append((source, target))
+                    continue
+                except OSError as e:
+                    failed.append(((source, target), e))
+                    continue
+                done.append((source, target, binned))
+                if warning:
+                    failed.append(((source, target), warning))
+                if binned is not None:
+                    index.forget(target)
+                if move:
+                    history.moved(versions, source, target)
+                if not (move and index.moved(source, target)):
+                    index.add(target)
+            index.db.close()
+            return done, failed
+
+        def after(result):
+            finished(*result, skipped)
+
+        self.background(title, [s for s, _, _ in planned], work, after, progress)
+        return True
+
+    def trash_all(self, paths, finished):
+        """finished(gone [(path, where it went)], failed [(path, error)], not reached [path])."""
+        database = self.finder.database
+
+        def work(cancel):
+            gone, failed, left, index = [], [], [], backend.Index(database)
+            for p in paths:
+                if cancel.is_set():
+                    left.append(p)
+                    continue
+                if backend.protected(p):
+                    failed.append((p, "your home folder, the folders above it and whole drives are protected"))
+                    continue
+                try:
+                    gone.append((p, trash(p)))
+                    index.forget(p)
+                except OSError as e:
+                    failed.append((p, e))
+            index.db.close()
+            return gone, failed, left
+
+        self.background(f"Deleting {len(paths)} item(s)", paths, work, lambda r: finished(*r))
+
+    def restore_items(self, items, finish, moved_back=False):
+        """Undo helper: move each (where it is, where it was) back, keeping what could not be moved."""
+        lost = [(old, "restore it from the Recycle Bin by hand") for now, old in items
+                if not now or not os.path.lexists(now)]
+        jobs = [(Path(now), old) for now, old in items if now and os.path.lexists(now)]
+
+        def finished(done, failed, skipped):
+            restored = {(s, t) for s, t, _ in done}
+            items[:] = [(now, old) for now, old in items
+                        if now and (Path(now), old) not in restored and (Path(now), old) in jobs]
+            if moved_back:  # only real files carry notes; things coming out of the bin do not
+                self.paths_changed([(s, t) for s, t, _ in done if s in moved_back])
+            if lost or failed:
+                self.problems("Could not undo everything", lost + [(job[1], e) for job, e in failed])
+            finish(not items or bool(failed or lost) and self.undo_blocked())
+
+        if not self.run_jobs(jobs, True, "Undoing", finished, make_parents=True):
+            finish(False)
+
+    # ---- actions
+
+    def delete(self, paths, then=None):
         paths = [p for p in paths if os.path.lexists(p)]
         if not paths:
             return self.statusBar().showMessage("Select a file first.")
-        gone, problem = [], None
-        for p in paths:
-            if p == Path.home() or p.parent == p:
-                problem = (p, "your home folder and whole drives are protected")
-                continue
-            try:
-                gone.append((p, trash(p)))
-            except OSError as e:
-                problem = (p, e)
-        if gone:
+        if self.in_use(paths):
+            return
+
+        def finished(gone, failed, left):
             self.files_changed()
+            if gone:
+                items = [(now, old) for old, now in reversed(gone)]
+                self.undoable(f"Sent {len(gone)} item(s) to the Recycle Bin",
+                              lambda finish: self.restore_items(items, finish))
+            if failed:
+                self.problems("Could not delete", failed, retry=lambda: self.delete([p for p, _ in failed], then))
+            if then:
+                then()
 
-            def restore():
-                for old, now in reversed(gone):
-                    try:
-                        if not now or os.path.lexists(old):
-                            raise OSError("restore it from the Recycle Bin by hand")
-                        old.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(now, str(old))
-                    except OSError as e:
-                        self.report(old, e)
-
-            self.undoable(f"Sent {len(gone)} item(s) to the Recycle Bin", restore)
-        if problem:
-            self.report(*problem)
+        self.trash_all(paths, finished)
 
     def to_clipboard(self, paths, cut):
         if not paths:
@@ -287,8 +491,8 @@ class FileOps:
         QApplication.clipboard().setMimeData(mime)
         self.statusBar().showMessage(f"{'Cut' if cut else 'Copied'} {len(paths)} item(s).", 4000)
 
-    def paste(self):
-        folder, mime = self.current_folder(), QApplication.clipboard().mimeData()
+    def paste(self, into=None):
+        folder, mime = into or self.current_folder(), QApplication.clipboard().mimeData()
         paths = local_paths(mime)
         if folder is None:
             return self.statusBar().showMessage("Open a folder to paste into.")
@@ -296,84 +500,125 @@ class FileOps:
             return self.statusBar().showMessage("Nothing to paste.")
         effect = bytes(mime.data(CUT))
         cut = bool(effect) and bool(effect[0] & 2) and not effect[0] & 1
-        if cut:
-            QApplication.clipboard().clear()
-        self.transfer(paths, folder, cut)
+        self.transfer(paths, folder, cut, from_clipboard=cut)
 
-    def transfer(self, paths, folder, move):
+    def transfer(self, paths, folder, move, from_clipboard=False, then=None):
         """Copy or move on a background thread, so big files do not freeze the window."""
-        if move:
-            paths = [p for p in paths if p.parent != folder]
-        if not paths:
+        if not folder.is_dir():
+            return self.problems(f"Could not {'move' if move else 'copy'}",
+                                 [(folder, "that destination folder does not exist")])
+        jobs = [(p, folder / p.name) for p in paths if not (move and p.parent == folder)]
+        if not jobs:
             return
         self.save()
-        busy = Busy(self, f"{'Moving' if move else 'Copying'} {len(paths)} item(s)")
 
-        def work():
-            done, problem = [], None
-            for p in paths:
-                try:
-                    done.append((p, (backend.move if move else copy)(p, folder)))
-                except OSError as e:
-                    problem = (p, e)
-            return done, problem
-
-        def finished(result):
-            busy.finish()
-            if isinstance(result, Exception):
-                return self.statusBar().showMessage(f"That did not work: {result}")
-            done, problem = result
+        def finished(done, failed, skipped):
             if done:
                 if move:
-                    self.paths_changed(done)
-
-                    def undo():
-                        back = []
-                        for old, new in done:
-                            try:
-                                back.append((new, backend.move(new, old.parent)))
-                            except OSError as e:
-                                self.report(new, e)
-                        self.paths_changed(back)
-                else:
-                    def undo():
-                        for _, new in done:
-                            try:
-                                trash(new)
-                            except OSError as e:
-                                self.report(new, e)
-
+                    self.paths_changed([(s, t) for s, t, _ in done])
                 self.files_changed()
-                self.undoable(f"{'Moved' if move else 'Copied'} {len(done)} item(s) to {folder.name or folder}", undo)
-            if problem:
-                self.report(*problem)
+                self.undoable(f"{'Moved' if move else 'Copied'} {len(done)} item(s) to {folder.name or folder}",
+                              self.undo_transfer(done, move))
+            if from_clipboard:
+                self.keep_cut(paths, [s for s, _, _ in done])
+            if then and not failed and not skipped:
+                then()
+            if failed:
+                again = [job[0] for job, _ in failed if os.path.lexists(job[0])]
+                self.problems(f"Could not {'move' if move else 'copy'} everything",
+                              [(job[0], e) for job, e in failed],
+                              retry=again and (lambda: self.transfer(again, folder, move, from_clipboard, then)))
 
-        in_background(self, work, finished)
+        self.run_jobs(jobs, move, f"{'Moving' if move else 'Copying'} {len(jobs)} item(s)", finished)
+
+    def keep_cut(self, cut, moved):
+        """After pasting a cut, leave only what did not move on the clipboard."""
+        if local_paths(QApplication.clipboard().mimeData()) != cut:
+            return  # something else has been copied meanwhile
+        left = [p for p in cut if p not in moved]
+        if left:
+            self.to_clipboard(left, True)
+        else:
+            QApplication.clipboard().clear()
+
+    def undo_transfer(self, done, move):
+        if move:  # newest first: a later item may have replaced an earlier one with the same name
+            items = []
+            for source, target, binned in reversed(done):
+                items.append((target, source))
+                if binned is not None:
+                    items.append((binned, target))
+            moved = {target for _, target, _ in done}
+            return lambda finish: self.restore_items(items, finish, moved_back=moved)
+        first = {}  # what each name held before the whole operation
+        for _, target, binned in done:
+            first.setdefault(target, binned)
+        replaced = [(binned, target) for target, binned in first.items() if binned is not None]
+        copies = list(first)
+
+        def undo(finish):
+            def finished(gone, failed, left):
+                copies[:] = [p for p, _ in failed] + left
+                if failed:
+                    self.problems("Could not undo everything", failed)
+                if copies:
+                    finish(bool(failed) and self.undo_blocked())
+                else:
+                    self.restore_items(replaced, finish)
+
+            present = [p for p in copies if os.path.lexists(p)]
+            if present:
+                self.trash_all(present, finished)
+            else:
+                self.restore_items(replaced, finish)
+
+        return undo
 
     def create(self, folder):
         where, kind = self.current_folder(), "folder" if folder else "file"
         if where is None:
             return self.statusBar().showMessage(f"Open a folder to make a new {kind} in.")
-        name, ok = QInputDialog.getText(self, f"New {kind}", "Name", text=f"New {kind}" + ("" if folder else ".txt"))
-        name = name.strip()
-        if not ok or not name:
-            return
-        if backend.BAD_NAME.search(name) or not name.strip("."):
-            return self.statusBar().showMessage("That name has characters Windows does not allow.")
-        new = where / name
-        try:
-            if folder:
-                new.mkdir()
-            else:
-                new.open("x").close()
-        except FileExistsError:
-            return self.statusBar().showMessage("Not created: that name already exists.")
-        except OSError as e:
-            return self.statusBar().showMessage(f"Could not create it: {e}")
+        name = f"New {kind}" + ("" if folder else ".txt")
+        while True:  # a refused name comes back to be corrected
+            name, ok = QInputDialog.getText(self, f"New {kind}", "Name", text=name)
+            name = name.strip()
+            if not ok or not name:
+                return
+            new = where / name
+            try:
+                if backend.BAD_NAME.search(name) or not name.strip("."):
+                    raise OSError("Windows does not allow that name.")
+                if folder:
+                    new.mkdir()
+                else:
+                    new.open("x").close()
+                break
+            except FileExistsError:
+                self.problems("Not created", [(new, "that name already exists")])
+            except OSError as e:
+                self.problems("Not created", [(new, e)])
+        self.finder.index.add(new)
         self.files_changed()
-        self.undoable(f"Created {name}", lambda: trash(new))
+
+        def undo(finish):
+            try:
+                filled = any(new.iterdir()) if new.is_dir() else new.stat().st_size > 0
+                if filled and QMessageBox.question(
+                        self.dialog_parent(), "Undo new " + kind,
+                        f"{name} is no longer empty. Send it to the Recycle Bin?",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return finish(True)
+                trash(new)
+                self.finder.index.forget(new)
+            except OSError as e:
+                self.problems("Could not undo", [(new, e)])
+                return finish(self.undo_blocked())
+            finish(True)
+
+        self.undoable(f"Created {name}", undo)
 
     def list_drives(self):
+        self.leave_missing_folder()
         found = drives()
         if found == getattr(self, "drive_cache", None):
             return
@@ -384,5 +629,3 @@ class FileOps:
             item.setData(Qt.UserRole, Path(root))
             item.setToolTip(label)
             self.drives.addItem(item)
-        if not self.folder.is_dir():  # the stick holding the open folder was pulled out
-            self.go(Path.home())
