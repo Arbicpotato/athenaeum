@@ -1,4 +1,4 @@
-"""Looks for a newer release on GitHub, shows what is new, and swaps in the new .exe."""
+﻿"""Looks for a newer release on GitHub, shows what is new, and swaps in the new .exe."""
 import glob, hashlib, json, os, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton, QTextB
 from fx import Frost, pad_sprite, squircle, tween
 from panels import in_background
 
-VERSION = "3.1"  # raise this before every release; the tag must be "v" + VERSION
+VERSION = "3.4"  # raise this before every release; the tag must be "v" + VERSION
 REPO = "Arbicpotato/athenaeum"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"
