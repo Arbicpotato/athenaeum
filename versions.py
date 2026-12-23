@@ -92,14 +92,17 @@ class Project:
             if self.git("rev-parse", "--git-dir") and self.own and self.git("ls-files", "-u"):
                 raise OSError("Finish the Git merge first.")
             now, index = self.snapshot(work)
+            def added():
+                return [p for p in self.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=A",
+                                            now, f"{commit}^{{tree}}").split("\0") if p]
+            # ignored files the version would overwrite are not in the snapshot yet: add them, so undo brings them back
+            ignored = [p for p in added() if os.path.isfile(self.folder / p)]
+            if ignored:
+                for i in range(0, len(ignored), 100):  # Windows limits command line length
+                    self.git("update-index", "--add", "--", *ignored[i:i + 100], index=index)
+                now = self.git("write-tree", index=index).strip()
             before = next((v["id"] for v in self.saved() if v["tree"] == now), None) \
                 or self.keep(now, f"Before switching to {name}")
-            added = self.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=A",
-                             now, f"{commit}^{{tree}}").split("\0")
-            # files that exist but are ignored are not in the backup, so they must not be overwritten
-            blocked = [p for p in added if p and os.path.isfile(self.folder / p)]
-            if blocked:
-                raise OSError("These ignored files would be overwritten. Move them first: " + ", ".join(blocked[:5]))
             self.git("read-tree", "-m", "-u", now, f"{commit}^{{tree}}", index=index)
         return before
 
