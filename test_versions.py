@@ -33,7 +33,7 @@ def test_switch_and_back(tmp_path, own):
         assert not (folder / ".git").exists()
 
 
-def test_ignored_file_is_not_overwritten(tmp_path):
+def test_ignored_file_is_backed_up(tmp_path):
     project = versions.Project(tmp_path / "app", tmp_path / "data")
     project.folder.mkdir()
     env = project.folder / ".env"
@@ -41,6 +41,7 @@ def test_ignored_file_is_not_overwritten(tmp_path):
     first = project.save("first")
     (project.folder / ".gitignore").write_text(".env\n")
     env.write_text("secret")
-    with pytest.raises(OSError):
-        project.go(first)
+    before = project.go(first)
+    assert env.read_text() == "old"
+    project.go(before)
     assert env.read_text() == "secret"
