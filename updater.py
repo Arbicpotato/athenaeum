@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton, QTextB
 from fx import Frost, pad_sprite, squircle, tween
 from panels import in_background
 
-VERSION = "3.5"  # raise this before every release; the tag must be "v" + VERSION
+VERSION = "3.6"  # raise this before every release; the tag must be "v" + VERSION
 REPO = "Arbicpotato/athenaeum"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 PAGE = f"https://github.com/{REPO}/releases/latest"

@@ -173,7 +173,11 @@ class Timeline(QWidget):
             found, now = result
             self.list.clear()
             here = False
-            for v in found:
+            backups = [v for v in found if v["name"].startswith("Before switching to ")]
+            shown = [v for v in found if v not in backups]
+            if backups:  # only the newest, so unsaved work stays reachable after the Undo toast is gone
+                shown.append({**backups[0], "name": "Latest backup"})
+            for v in shown:
                 current = v["tree"] == now and not here
                 here = here or current
                 stamp = time.strftime("%d %b, %H:%M", time.localtime(v["time"]))
