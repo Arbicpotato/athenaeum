@@ -2,7 +2,7 @@
 
 Saved versions are Git commits under refs/athenaeum/, so branches, HEAD and pushes are never touched.
 A folder without its own .git gets a private repository outside the folder."""
-import hashlib, os, shutil, subprocess, tempfile, time
+import hashlib, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -103,7 +103,17 @@ class Project:
                 now = self.git("write-tree", index=index).strip()
             before = next((v["id"] for v in self.saved() if v["tree"] == now), None) \
                 or self.keep(now, f"Before switching to {name}")
-            self.git("read-tree", "-m", "-u", now, f"{commit}^{{tree}}", index=index)
+            target = f"{commit}^{{tree}}"
+            running = Path(sys.executable).resolve()
+            if getattr(sys, "frozen", False) and running.is_relative_to(self.folder.resolve()):
+                # Windows cannot replace a running program: leave our own .exe out of both sides
+                own = running.relative_to(self.folder.resolve()).as_posix()
+                other = Path(work) / "target"
+                self.git("read-tree", target, index=other)
+                for i in (index, other):
+                    self.git("update-index", "--force-remove", "--", own, index=i)
+                now, target = (self.git("write-tree", index=i).strip() for i in (index, other))
+            self.git("read-tree", "-m", "-u", now, target, index=index)
         return before
 
 

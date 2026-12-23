@@ -45,3 +45,19 @@ def test_ignored_file_is_backed_up(tmp_path):
     assert env.read_text() == "old"
     project.go(before)
     assert env.read_text() == "secret"
+
+
+def test_running_exe_is_left_alone(tmp_path, monkeypatch):
+    project = versions.Project(tmp_path / "app", tmp_path / "data")
+    project.folder.mkdir()
+    exe = project.folder / "Athenaeum.exe"
+    note = project.folder / "a.txt"
+    exe.write_text("old app")
+    note.write_text("old")
+    first = project.save("first")
+    exe.write_text("running app")
+    note.write_text("new")
+    monkeypatch.setattr(versions.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(versions.sys, "executable", str(exe))
+    project.go(first)
+    assert exe.read_text() == "running app" and note.read_text() == "old"
