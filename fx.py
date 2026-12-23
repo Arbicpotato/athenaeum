@@ -54,7 +54,7 @@ class Frost(QWidget):
 
 class Toast(Frost):
     """Says what just happened and offers Undo, instead of asking 'are you sure' first."""
-    def __init__(self, win, text, undo):
+    def __init__(self, win, text, undo, label="Undo"):
         old = getattr(win, "toast", None)
         if old:
             old.hide()
@@ -63,9 +63,10 @@ class Toast(Frost):
         win.toast = self
         row = QHBoxLayout(self)
         row.addWidget(QLabel(text))
-        button = QPushButton("Undo")
-        button.clicked.connect(lambda: (self.hide(), undo()))
-        row.addWidget(button)
+        if undo:
+            button = QPushButton(label)
+            button.clicked.connect(lambda: (self.hide(), undo()))
+            row.addWidget(button)
         self.adjustSize()
         x, y = (win.width() - self.width()) // 2, win.height() - self.height() - 36
         tween(self, 40.0, 0.0, 300, lambda v: self.move(x, int(y + v)), curve=QEasingCurve.OutBack)

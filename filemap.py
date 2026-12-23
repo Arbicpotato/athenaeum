@@ -15,6 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import backend
+from explorer import Explorer
 import ai
 import devtools
 import gitui
@@ -60,7 +61,7 @@ def theme(dark):
     return dict(bg=bg, panel=panel, text=text, edge=edge), f"""
     QMainWindow, QDialog, QMenu, QToolTip, QComboBox QAbstractItemView {{ background:{bg}; }}
     QWidget {{ color:{text}; font-family:'Segoe UI'; font-size:10pt; }}
-    QListWidget, QTreeView, QPlainTextEdit, QLineEdit, QComboBox, QGraphicsView {{
+    QListView, QTreeView, QPlainTextEdit, QLineEdit, QComboBox, QGraphicsView {{
         background:{glass}; border:1px solid {edge}; border-radius:10px; padding:4px; }}
     QPushButton, QTabBar::tab {{ background:{glass}; border:1px solid {edge}; border-radius:15px; padding:7px 16px; }}
     QTabBar::tab {{ margin:0 6px 8px 0; }} QListWidget {{ border:0; }} QListWidget::item {{ padding:7px; border-radius:8px; }}
@@ -77,8 +78,8 @@ def theme(dark):
     QPushButton:checked {{ background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #3fa7a0,stop:1 #4b8fc4); color:white; border:0; }}
     QLineEdit, QComboBox {{ border-radius:14px; padding:6px 12px; }} QLineEdit:focus, QPlainTextEdit:focus {{ border:2px solid #3fa7a0; }}
     QTreeView::item {{ padding:6px 2px; }}
-    QTreeView::item:hover, QListWidget::item:hover {{ background:rgba(63,167,160,45); }}
-    QTreeView::item:selected, QListWidget::item:selected {{ background:rgba(63,167,160,95); color:{text}; }}
+    QTreeView::item:hover, QListView::item:hover {{ background:rgba(63,167,160,45); }}
+    QTreeView::item:selected, QListView::item:selected {{ background:rgba(63,167,160,95); color:{text}; }}
     QLabel#brand {{ color:#3fa7a0; font-size:18pt; }} QMenu {{ border:1px solid {edge}; padding:6px; }}
     QMenu::item {{ padding:7px 22px; }} QMenu::item:selected {{ background:#3fa7a0; color:white; }}
     QToolTip {{ border:1px solid {edge}; padding:5px; }}
@@ -639,7 +640,7 @@ class Pond(QGraphicsView):
         self.window().roam()
 
 
-class Window(Extras, FileOps, QMainWindow):
+class Window(Extras, FileOps, Explorer, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(" ")  # a space: an empty title would show "python"
@@ -650,6 +651,7 @@ class Window(Extras, FileOps, QMainWindow):
         self.analysed, self.analysing = {}, set()
         self.checking, self.keeping = False, False
         self.jobs, self.closing, self.bin_refresh = {}, False, None  # running file jobs: {cancel: paths}
+        self.redos, self.redoing = [], None
         self.versions = DATA / ".athenaeum-history"
         self.database = DATA / ".filemap.db"
         self.store = backend.Store(self.database, DATA / ".filemap.json")
@@ -874,6 +876,7 @@ class Window(Extras, FileOps, QMainWindow):
         self.set_mode(False)
         self.setup_fileops()
         self.setup_extras()
+        self.setup_explorer()
         self.finder.reindex()
 
     def back(self):
@@ -983,14 +986,14 @@ class Window(Extras, FileOps, QMainWindow):
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(
             lambda pos: self.file_menu(self.tree_paths(self.tree), self.tree.viewport().mapToGlobal(pos)))
-        self.finder.text.textChanged.connect(lambda _: self.tree.setVisible(not self.finder.active()))
+        self.finder.text.textChanged.connect(lambda _: self.show_file_view())
         for box in (self.finder.kind, self.finder.size, self.finder.date):
-            box.currentIndexChanged.connect(lambda _: self.tree.setVisible(not self.finder.active()))
+            box.currentIndexChanged.connect(lambda _: self.show_file_view())
         side = Glass()
         side.setFixedWidth(220)
         inner = QVBoxLayout(side)
         inner.addWidget(QLabel("Pinned folders", objectName="head"))
-        pins = QListWidget()
+        pins = self.pins = QListWidget()
         for name in ("", "Desktop", "Documents", "Downloads", "Pictures"):
             path = Path.home() / name
             if path.is_dir():
@@ -1007,9 +1010,11 @@ class Window(Extras, FileOps, QMainWindow):
         inner.addWidget(QLabel("Projects", objectName="head"))
         self.shortcuts.itemClicked.connect(lambda i: self.add_project(i.data(Qt.UserRole)))
         inner.addWidget(self.shortcuts)
+        self.build_view_options(inner)
         body = QHBoxLayout()
         body.addWidget(side)
         body.addWidget(self.tree)
+        body.addWidget(self.build_icons())
         body.addWidget(self.finder.results)
         col.addLayout(body, 1)
         self.go(Path.home())
@@ -1018,6 +1023,10 @@ class Window(Extras, FileOps, QMainWindow):
     def go(self, folder, remember=True):
         if not folder.is_dir():
             return self.statusBar().showMessage("That folder does not exist.")
+        try:
+            os.scandir(folder).close()
+        except OSError as e:
+            return self.problems("Cannot open this folder", [(folder, e)])
         if remember and getattr(self, "folder", None) not in (None, folder):
             self.visited.append(self.folder)
             self.ahead = []
@@ -1025,7 +1034,9 @@ class Window(Extras, FileOps, QMainWindow):
         self.address.setText(str(folder))
         self.sizes.reset()
         self.files.index(str(folder))
-        self.tree.setRootIndex(self.sizes.mapFromSource(self.files.index(str(folder))))
+        root = self.sizes.mapFromSource(self.files.index(str(folder)))
+        self.tree.setRootIndex(root)
+        self.icons.setRootIndex(root)
 
     def activate(self, index):
         path = Path(self.files.filePath(self.sizes.mapToSource(index)))
@@ -1072,7 +1083,7 @@ class Window(Extras, FileOps, QMainWindow):
     def tree_paths(self, tree):
         model = tree.model()
         paths = []
-        for index in tree.selectionModel().selectedRows(0):
+        for index in dict.fromkeys(i.siblingAtColumn(0) for i in tree.selectionModel().selectedIndexes()):
             if model is self.sizes:
                 index = self.sizes.mapToSource(index)
                 paths.append(Path(self.files.filePath(index)))
@@ -1143,6 +1154,7 @@ class Window(Extras, FileOps, QMainWindow):
         if len(paths) == 1 and paths[0].is_file() and not history.has_git(paths[0]):
             menu.addAction("Earlier versions...", lambda: self.show_versions(paths[0]))
         folder = (paths[0] if paths[0].is_dir() else paths[0].parent) if paths else self.current_folder()
+        self.add_explorer_actions(menu, paths)
         menu.addAction("Open terminal here", lambda: devtools.terminal(self, folder))
         menu.addAction("Open in VS Code", lambda: devtools.vscode(self, folder))
         menu.exec(pos)
@@ -1268,7 +1280,7 @@ class Window(Extras, FileOps, QMainWindow):
         d["extra"] = [x for x in d["extra"] if x != p]
         self.boxes.pop(path, None)
         self.changed()
-        self.undo_project(f"Forgot {path.name}", key, before)
+        self.undo_project(f"Forgot {path.name}", key, before, lambda: self.forget(path))
 
     def customise_menu(self):
         editor = MenuEditor(self, self.prefs.get("menu", MENU_DEFAULT))
@@ -1299,6 +1311,8 @@ class Window(Extras, FileOps, QMainWindow):
         old = paths[0]
         name = old.name
         while True:  # a refused name comes back to be corrected
+            stem = len(name) if old.is_dir() else len(Path(name).stem)
+            QTimer.singleShot(0, lambda n=stem: self.select_in_dialog(n))  # runs once the box is open
             name, ok = QInputDialog.getText(self, "Rename", "New name", text=name)
             name = name.strip()
             if not ok or not name or name == old.name:
@@ -1308,8 +1322,17 @@ class Window(Extras, FileOps, QMainWindow):
                 self.problems("Not renamed", [(old, f"Windows does not allow the name {name}")])
             elif new.exists() and os.path.normcase(new) != os.path.normcase(old):
                 self.problems("Not renamed", [(old, f"the name {name} is already taken")])
-            else:
+            elif old.is_dir() or new.suffix.lower() == old.suffix.lower() or QMessageBox.question(
+                    self, "Change the extension?", f"The file may stop opening if {old.suffix or 'no extension'} "
+                    f"becomes {new.suffix or 'no extension'}. Rename it?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
                 return self.apply_names([(old, new)])
+
+    def select_in_dialog(self, length):
+        box = QApplication.activeModalWidget()
+        edit = box.findChild(QLineEdit) if box else None
+        if edit:
+            edit.setSelection(0, length)
 
     def bulk_dialog(self, paths):
         dialog = QDialog(self)
@@ -1331,6 +1354,9 @@ class Window(Extras, FileOps, QMainWindow):
         done, errors = backend.apply_rename(pairs)
         if done and remember:
             self.history.append(done)
+            if self.redoing != "rename":
+                self.redos.clear()
+            self.redoing = None
         for old, new in done:  # shortcut: walks a renamed folder on the screen thread; move to a job if it lags
             history.moved(self.versions, old, new)
         self.paths_changed(done)
@@ -1359,11 +1385,22 @@ class Window(Extras, FileOps, QMainWindow):
                 return self.undo_names(self.history.pop(i))
         self.statusBar().showMessage("No rename to undo.")
 
+    def redo(self):
+        if self.jobs:
+            return self.statusBar().showMessage("Wait for the current file job to finish, then redo.")
+        if not self.redos:
+            return self.statusBar().showMessage("Nothing to redo.")
+        self.redoing, again = self.redos.pop()
+        again()
+
     def undo_names(self, pairs):
         done = self.apply_names([(b, a) for a, b in pairs], remember=False)
         left = [(a, b) for a, b in pairs if (b, a) not in done]
         if left and not self.undo_blocked():
             self.history.append(left)
+        if done and not left:
+            self.redos.append(("rename", lambda: self.apply_names(pairs)))
+            self.notice(f"Undid: renamed {len(pairs)} item(s)", self.redo)
 
     def paths_changed(self, pairs):
         """After a move or rename: carry notes, lines, projects, open tabs and the search index along."""
@@ -1412,6 +1449,8 @@ class Window(Extras, FileOps, QMainWindow):
 
     def refresh_now(self):
         """Re-read what is on screen, and re-index only the open folder, which is far quicker than everything."""
+        self.sizes.reset()  # count folder sizes again
+        self.tree.viewport().update()
         in_project = bool(self.stack.currentIndex())
         folder = self.key if in_project else self.current_folder()
         if in_project:
@@ -1486,9 +1525,10 @@ class Window(Extras, FileOps, QMainWindow):
             self.root = self.root_of(key)
             self.refresh(force=True)
         self.list_projects()
-        self.undo_project(f"Removed {len(paths)} item(s) from {project_name(key)}", key, before)
+        self.undo_project(f"Removed {len(paths)} item(s) from {project_name(key)}", key, before,
+                          lambda: self.remove_from_project(key, paths))
 
-    def undo_project(self, message, key, before):
+    def undo_project(self, message, key, before, again):
         """Offer to put a project's saved data back as it was."""
         def undo(finish):
             self.saved[key] = before
@@ -1500,7 +1540,7 @@ class Window(Extras, FileOps, QMainWindow):
             self.list_projects()
             finish(True)
 
-        self.undoable(message, undo)
+        self.undoable(message, undo, again)
 
     def root_of(self, key):
         if not key.startswith(VIRTUAL):
@@ -1562,7 +1602,8 @@ class Window(Extras, FileOps, QMainWindow):
         self.list_projects()
 
         if data is not None:
-            self.undo_project(f"Removed {project_name(key)}. Files on disk are untouched.", key, data)
+            self.undo_project(f"Removed {project_name(key)}. Files on disk are untouched.", key, data,
+                              lambda: self.remove_project(key))
 
     def set_project_status(self, key, value):
         self.saved[key]["project_status"] = value
@@ -1940,7 +1981,7 @@ class Window(Extras, FileOps, QMainWindow):
                     self.write()
                 finish(True)
 
-            self.undoable("Rearranged the map", undo)
+            self.undoable("Rearranged the map", undo, self.arrange)
 
     def fit(self):
         area = self.scene.itemsBoundingRect().adjusted(-40, -80, 40, 30)
@@ -2091,11 +2132,15 @@ class Window(Extras, FileOps, QMainWindow):
         self.perform_move(paths, folder, then=self.dest.clear)  # an old path must not catch the next move
 
     def open_file(self, path):
+        if not path.exists():
+            return self.problems("Could not open", [(path, "it is no longer there")])
         # Opening a script with its default app would run it, so code opens in Notepad.
         if path.suffix.lower() in CODE - {".html"}:
-            QProcess.startDetached("notepad.exe", [str(path)])
+            opened = QProcess.startDetached("notepad.exe", [str(path)])[0]
         else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        if not opened:
+            self.problems("Could not open", [(path, "Windows found no app that can open it")])
 
     def closeEvent(self, e):
         if self.jobs:

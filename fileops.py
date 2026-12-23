@@ -103,7 +103,7 @@ class Dropper(QObject):
         folder, model = self.hover, self.tree.model()
         if folder is None:
             return
-        if self.tree is self.win.tree:
+        if self.tree in (self.win.tree, self.win.icons):
             self.win.go(folder)
         elif hasattr(model, "filePath"):  # side-by-side panes expand in place
             self.tree.expand(model.index(str(folder)))
@@ -169,7 +169,7 @@ class FileOps:
     """Mixed into the main window."""
 
     def setup_fileops(self):
-        views = [self.tree, self.finder.results, self.view, *(tree for tree, _ in self.panes)]
+        views = [self.tree, self.icons, self.finder.results, self.view, *(tree for tree, _ in self.panes)]
         for view in views:  # tied to the file views, so typing in text boxes is left alone
             for keys, fn in (("Del", lambda: self.delete(self.selection())),
                              ("Ctrl+C", lambda: self.to_clipboard(self.selection(), False)),
@@ -180,6 +180,7 @@ class FileOps:
         for tree in (self.tree, *(tree for tree, _ in self.panes)):
             Dropper(self, tree)
             Band(tree)  # installed last, so it sees the mouse first
+        Dropper(self, self.icons)
         Band(self.finder.results)
         self.drive_timer = QTimer(self, interval=3000, timeout=self.list_drives)
         self.drive_timer.start()
@@ -191,7 +192,8 @@ class FileOps:
                 ("Copy selected files", "Ctrl+C", lambda: self.to_clipboard(self.selection(), False)),
                 ("Cut selected files", "Ctrl+X", lambda: self.to_clipboard(self.selection(), True)),
                 ("Paste", "Ctrl+V", self.paste),
-                ("Delete to Recycle Bin", "Del", lambda: self.delete(self.selection()))]
+                ("Delete to Recycle Bin", "Del", lambda: self.delete(self.selection())),
+                *self.explorer_commands()]
 
     def add_file_actions(self, menu, paths):
         """Put these at the foot of a right-click menu."""
@@ -221,7 +223,7 @@ class FileOps:
                 return Path(model.filePath(tree.rootIndex()))
         return None
 
-    def undoable(self, message, undo):
+    def undoable(self, message, undo, redo=None):
         """undo(finish) reverses the action, then calls finish(True), or finish(False) to stay undoable."""
         def once():
             if once not in self.history:
@@ -230,18 +232,30 @@ class FileOps:
                 return self.statusBar().showMessage("Wait for the current file job to finish, then undo.")
             self.history.remove(once)
 
-            def finish(done):
+            def finish(done, undid=True):
                 if not done:
                     self.history.append(once)
                 self.files_changed()
+                if done and undid:
+                    if redo:
+                        self.redos.append((message, redo))
+                    self.notice(f"Undid: {message}", self.redo if redo else None)
 
             undo(finish)
 
         self.history.append(once)
+        if message != self.redoing:  # something new happened: the old redo steps no longer fit
+            self.redos.clear()
+        self.redoing = None
         Toast(self, message, once)
+
+    def notice(self, text, redo=None):
+        Toast(self, text, redo, "Redo")
 
     def files_changed(self):
         self.leave_missing_folder()
+        self.sizes.reset()  # 34: folder sizes are counted again
+        self.tree.viewport().update()
         if self.finder.active():
             self.finder.run()
         if self.bin_refresh:
@@ -455,7 +469,7 @@ class FileOps:
                 self.paths_changed([(s, t) for s, t, _ in done if s in moved_back])
             if lost or failed:
                 self.problems("Could not undo everything", lost + [(job[1], e) for job, e in failed])
-            finish(not items or bool(failed or lost) and self.undo_blocked())
+            finish(not items or bool(failed or lost) and self.undo_blocked(), not items and not lost)
 
         if not self.run_jobs(jobs, True, "Undoing", finished, make_parents=True):
             finish(False)
@@ -474,7 +488,8 @@ class FileOps:
             if gone:
                 items = [(now, old) for old, now in reversed(gone)]
                 self.undoable(f"Sent {len(gone)} item(s) to the Recycle Bin",
-                              lambda finish: self.restore_items(items, finish))
+                              lambda finish: self.restore_items(items, finish),
+                              lambda: self.delete([old for old, _ in gone]))
             if failed:
                 self.problems("Could not delete", failed, retry=lambda: self.delete([p for p, _ in failed], then))
             if then:
@@ -509,7 +524,7 @@ class FileOps:
                                  [(folder, "that destination folder does not exist")])
         jobs = [(p, folder / p.name) for p in paths if not (move and p.parent == folder)]
         if not jobs:
-            return
+            return self.notice(f"Already in {folder.name or folder}. Nothing was moved.")
         self.save()
 
         def finished(done, failed, skipped):
@@ -517,8 +532,10 @@ class FileOps:
                 if move:
                     self.paths_changed([(s, t) for s, t, _ in done])
                 self.files_changed()
+                self.reveal([t for _, t, _ in done])
+                sources = [s for s, _, _ in done]
                 self.undoable(f"{'Moved' if move else 'Copied'} {len(done)} item(s) to {folder.name or folder}",
-                              self.undo_transfer(done, move))
+                              self.undo_transfer(done, move), lambda: self.transfer(sources, folder, move))
             if from_clipboard:
                 self.keep_cut(paths, [s for s, _, _ in done])
             if then and not failed and not skipped:
@@ -562,7 +579,7 @@ class FileOps:
                 if failed:
                     self.problems("Could not undo everything", failed)
                 if copies:
-                    finish(bool(failed) and self.undo_blocked())
+                    finish(bool(failed) and self.undo_blocked(), False)
                 else:
                     self.restore_items(replaced, finish)
 
@@ -597,25 +614,44 @@ class FileOps:
                 self.problems("Not created", [(new, "that name already exists")])
             except OSError as e:
                 self.problems("Not created", [(new, e)])
+        self.created(new, kind)
+
+    def created(self, new, kind):
         self.finder.index.add(new)
         self.files_changed()
+        self.reveal([new])
+        binned = []  # where Undo put it, so Redo can bring the same one back
 
         def undo(finish):
             try:
                 filled = any(new.iterdir()) if new.is_dir() else new.stat().st_size > 0
                 if filled and QMessageBox.question(
                         self.dialog_parent(), "Undo new " + kind,
-                        f"{name} is no longer empty. Send it to the Recycle Bin?",
+                        f"{new.name} is no longer empty. Send it to the Recycle Bin?",
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                    return finish(True)
-                trash(new)
+                    return finish(True, False)
+                binned.append(trash(new))
                 self.finder.index.forget(new)
             except OSError as e:
                 self.problems("Could not undo", [(new, e)])
-                return finish(self.undo_blocked())
+                return finish(self.undo_blocked(), False)
             finish(True)
 
-        self.undoable(f"Created {name}", undo)
+        def redo():
+            try:
+                if os.path.lexists(new):
+                    raise OSError("that name is taken now")
+                if binned and binned[-1] and os.path.lexists(binned[-1]):
+                    shutil.move(binned[-1], str(new))
+                elif kind == "folder":
+                    new.mkdir()
+                else:
+                    new.open("x").close()
+            except OSError as e:
+                return self.problems("Could not redo", [(new, e)])
+            self.created(new, kind)
+
+        self.undoable(f"Created {new.name}", undo, redo)
 
     def list_drives(self):
         self.leave_missing_folder()

@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout
 
+import backend
 from backend import human
 from band import Band
 
@@ -41,10 +42,7 @@ def restore(info, content, original):
 
 def destroy(info, content):
     """Delete a binned item for good."""
-    if os.path.isdir(content) and not os.path.islink(content):
-        shutil.rmtree(content)
-    else:
-        os.remove(content)
+    backend.remove(content)  # handles read-only files, which Windows otherwise refuses
     info.unlink()
 
 
@@ -85,28 +83,52 @@ def show(win):
         win.run_jobs([(content, original) for _, content, original in rows], True, "Restoring",
                      finished, make_parents=True)
 
-    def delete_forever():
-        rows = [r for r in tree.selectedItems() if not r.isHidden()]
-        if not rows or QMessageBox.question(
-                box, "Delete permanently", f"Permanently delete {len(rows)} item(s)? This cannot be undone.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+    def destroy_rows(rows, question):
+        rows = [tuple(map(Path, r.data(0, Qt.UserRole))) for r in rows]
+        if not rows or QMessageBox.question(box, "Delete permanently", question,
+                                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        for row in rows:
-            info, content, original = map(Path, row.data(0, Qt.UserRole))
-            try:
-                destroy(info, content)
-                row.setHidden(True)
-            except OSError as e:
-                win.report(original, e)
+
+        def work(cancel):
+            failed = []
+            for info, content, original in rows:
+                if cancel.is_set():
+                    break
+                try:
+                    destroy(info, content)
+                except OSError as e:
+                    failed.append((original, e))
+            return failed
+
+        def finished(failed):
+            fill()
+            if failed:
+                win.problems("Could not delete everything", failed)
+
+        win.background(f"Deleting {len(rows)} item(s)", [content for _, content, _ in rows], work, finished)
+
+    def delete_forever():
+        rows = tree.selectedItems()
+        destroy_rows(rows, f"Permanently delete {len(rows)} item(s)? This cannot be undone.")
+
+    def empty():
+        fill()  # count what is really there now
+        rows = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+        if not rows:
+            return win.statusBar().showMessage("The Recycle Bin is already empty.")
+        destroy_rows(rows, f"Empty the Recycle Bin? {len(rows)} item(s) will be gone for good.")
 
     Band(tree)
     forever = QPushButton("Delete permanently")
     forever.clicked.connect(delete_forever)
+    all_of_it = QPushButton("Empty Recycle Bin")
+    all_of_it.clicked.connect(empty)
     button = QPushButton("Restore selected")
     button.clicked.connect(put_back)
     col.addWidget(tree)
     col.addWidget(button)
     col.addWidget(forever)
+    col.addWidget(all_of_it)
     fill()
     win.bin_refresh = fill
     box.destroyed.connect(lambda: setattr(win, "bin_refresh", None))

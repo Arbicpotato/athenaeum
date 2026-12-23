@@ -1,9 +1,11 @@
 """The file management widgets: indexed search, folder sizes, bulk rename, move box, menu editor."""
 import json, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QObject, QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QIcon, QImageReader, QPixmap
+from PySide6.QtCore import QDir, QObject, QSortFilterProxyModel, Qt, QTimer, Signal, QMimeData, QUrl
 from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
@@ -13,6 +15,8 @@ MENU = ["Open", "Open containing folder", "Add to project", "Move to...", "Renam
         "Copy path", "Who is locking this?"]
 MENU_DEFAULT = ["Open", "Add to project", "Move to...", "Rename...", "Who is locking this?"]
 
+
+PICTURES = {bytes(f).decode().lower() for f in QImageReader.supportedImageFormats()}
 
 class Signals(QObject):
     done = Signal(object)
@@ -146,15 +150,18 @@ class RenamePanel(QWidget):
 class SizeProxy(QSortFilterProxyModel):
     """The file list with real folder sizes, worked out in the background, and sorting by them."""
     ready = Signal(int, str, object)
+    pictured = Signal(object, str, object)
     closed = False
 
     def __init__(self, model):
         super().__init__()
         self.sizes, self.pending, self.generation, self.known = {}, {}, 0, {}
+        self.thumbs, self.pictures, self.cut = False, {}, set()  # icon view pictures, and files waiting to move
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.setSourceModel(model)
         self.later = QTimer(self, singleShot=True, interval=300, timeout=self.invalidate)
         self.ready.connect(self.store)
+        self.pictured.connect(self.store_picture)
 
     def reset(self):
         """Called on every folder change: forget queued work so sizes are fresh and relevant."""
@@ -185,7 +192,42 @@ class SizeProxy(QSortFilterProxyModel):
             elif not self.later.isActive():
                 self.later.start()
 
+    def picture(self, source):
+        """A thumbnail for an image file, loaded in the background; None until it is ready."""
+        model = self.sourceModel()
+        path = model.filePath(source)
+        if self.closed or os.path.splitext(path)[1].lower()[1:] not in PICTURES:
+            return None
+        key = path, model.lastModified(source).toMSecsSinceEpoch()
+        if key not in self.pictures:
+            self.pictures[key] = None
+
+            def work():
+                reader = QImageReader(path)
+                reader.setAutoTransform(True)
+                size = reader.size()
+                if size.isValid():
+                    reader.setScaledSize(size.scaled(128, 128, Qt.KeepAspectRatio))
+                image = reader.read()
+                if not image.isNull():
+                    self.pictured.emit(key, path, image)
+
+            self.pool.submit(work)
+        return self.pictures[key]
+
+    def store_picture(self, key, path, image):
+        self.pictures[key] = QIcon(QPixmap.fromImage(image))
+        cell = self.mapFromSource(self.sourceModel().index(path, 0))
+        self.dataChanged.emit(cell, cell)
+
     def data(self, index, role=Qt.DisplayRole):
+        if role == Qt.DecorationRole and index.column() == 0 and self.thumbs:
+            picture = self.picture(self.mapToSource(index))
+            if picture:
+                return picture
+        if role == Qt.ForegroundRole and self.cut:
+            if self.sourceModel().filePath(self.mapToSource(index)) in self.cut:
+                return QColor(128, 128, 128, 150)
         if role == Qt.DisplayRole and index.column() == 1:
             source = self.mapToSource(index)
             if self.sourceModel().isDir(source):
@@ -264,6 +306,24 @@ def suggest_links(files, known):
     return {(Path(a), Path(b)): why for a, b, why in found}
 
 
+class Results(QTreeWidget):
+    """Search results that can be dragged into folders and other apps."""
+    def mimeTypes(self):
+        return ["text/uri-list"]
+
+    def mimeData(self, items):
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(i.data(0, Qt.UserRole)) for i in items])
+        return mime
+
+    def startDrag(self, actions):
+        items = self.selectedItems()
+        if items:
+            drag = QDrag(self)
+            drag.setMimeData(self.mimeData(items))
+            drag.exec(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
+
+
 class SearchPanel(QWidget):
     """Instant search over our own index, with type, size and date filters."""
     SIZES = {"Any size": 0, "Over 1 MB": 1 << 20, "Over 10 MB": 10 << 20, "Over 100 MB": 100 << 20,
@@ -293,8 +353,9 @@ class SearchPanel(QWidget):
         col.addLayout(row)
         self.note = QLabel("")
         col.addWidget(self.note)
-        self.results = QTreeWidget(rootIsDecorated=False, sortingEnabled=True,
+        self.results = Results(rootIsDecorated=False, sortingEnabled=True,
                                    selectionMode=QAbstractItemView.ExtendedSelection)
+        self.results.setDragEnabled(True)
         self.results.setHeaderLabels(["Name", "Folder", "Size", "Modified"])
         self.results.sortByColumn(3, Qt.DescendingOrder)
         self.results.header().setSectionResizeMode(1, QHeaderView.Stretch)

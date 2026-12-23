@@ -7,7 +7,7 @@ import gitui
 from shiboken6 import isValid
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QGraphicsRectItem, QGraphicsSimpleTextItem, QInputDialog, QLabel, QPlainTextEdit,
+from PySide6.QtWidgets import (QMessageBox, QAbstractItemView, QDialog, QFileDialog, QGraphicsRectItem, QGraphicsSimpleTextItem, QInputDialog, QLabel, QPlainTextEdit,
                                QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from backend import human
@@ -141,7 +141,7 @@ class Workspaces:
                 self.write()
                 finish(True)
 
-            self.undoable("Workspace cleared.", undo)
+            self.undoable("Workspace cleared.", undo, self.clear_workspace)
 
     def space_map(self):
         root = self.scan_root()
@@ -260,6 +260,17 @@ class Extras(Workspaces):
 
             def remove():
                 chosen = [i for i in tree.selectedItems() if i.data(0, Qt.UserRole)]
+                if title == "Duplicates":
+                    lost = 0
+                    for n in range(tree.topLevelItemCount()):
+                        group = tree.topLevelItem(n)
+                        left = [group.child(c) for c in range(group.childCount()) if not group.child(c).isHidden()]
+                        lost += bool(left) and all(i.isSelected() for i in left)
+                    if lost and QMessageBox.question(
+                            box, "Delete every copy?", f"For {lost} file(s) no copy would be left. "
+                            "They would all go to the Recycle Bin. Continue?",
+                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                        return
                 def hide():
                     for i in chosen:
                         if isValid(tree) and not os.path.lexists(i.data(0, Qt.UserRole)):
