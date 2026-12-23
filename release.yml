@@ -19,8 +19,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pytest pyinstaller
+      - name: Tag must match updater.VERSION
+        shell: bash
+        run: python -c "import os, updater; assert os.environ['GITHUB_REF_NAME'] == 'v' + updater.VERSION"
       - run: python filemap.py --selftest
-      - run: python -m pytest test_filemap.py
+      - run: python -m pytest test_filemap.py test_updater.py test_versions.py
       - run: python -m PyInstaller --onefile --windowed --name Athenaeum --icon app.ico filemap.py
       - name: Publish with checksum
         shell: bash

@@ -21,6 +21,8 @@ import devtools
 import gitui
 import history
 import ports
+import updater
+import versions
 from cards import CardDeck
 from extras import Extras, Frame, folder_layout
 from fileops import BinButton, FileOps
@@ -828,6 +830,9 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         commit = QPushButton("Commit...")
         commit.clicked.connect(lambda: gitui.show(self))
         col.addWidget(commit)
+        self.past = QPushButton("Version history", checkable=True)
+        self.past.toggled.connect(lambda on: drawer(self.past_panel, on, self.motion, 280))
+        col.addWidget(self.past)
         apps = QPushButton("Running apps...")
         apps.clicked.connect(lambda: ports.show(self))
         col.addWidget(apps)
@@ -845,9 +850,13 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         col.addWidget(QLabel("Files", objectName="head"))
         col.addWidget(self.list)
         self.list_projects()
-        for w in (sidebar, self.tabs, self.details):
+        self.past_panel = Glass()
+        self.timeline = versions.Timeline(self, DATA)
+        QVBoxLayout(self.past_panel).addWidget(self.timeline)
+        self.past_panel.hide()
+        for w in (sidebar, self.tabs, self.details, self.past_panel):
             split.addWidget(w)
-        split.setSizes([230, 750, 300])
+        split.setSizes([230, 750, 300, 280])
         self.open_tabs = QTabBar(tabsClosable=True, expanding=False, drawBase=False)
         self.open_tabs.setStyleSheet("QTabBar::tab { padding:6px 12px 6px 18px; margin:0 8px 0 0; }")
         self.open_tabs.currentChanged.connect(self.switch_tab)
@@ -877,6 +886,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         self.setup_fileops()
         self.setup_extras()
         self.setup_explorer()
+        self.updates = updater.Updater(self)
         self.finder.reindex()
 
     def back(self):
@@ -942,6 +952,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
             ("Forward", "Alt+Right", self.forward),
             ("Up one folder", "Alt+Up", lambda: self.go(self.folder.parent)),
             ("Enter or leave full screen", "F11", self.full_screen),
+            ("Check for updates", "", lambda: self.updates.check(manual=True)),
             ("Close the app", "Alt+F4", self.close),
         ]
         commands += [(f"Open project: {project_name(k)}", "", lambda k=k: (self.mode.setChecked(True), self.open_project(k)))
@@ -2186,4 +2197,5 @@ if __name__ == "__main__":
         app.setStyle("Fusion")
         win = Window()
         win.showMaximized()  # fills the screen and keeps minimise, maximise and close
+        win.updates.start()
         sys.exit(app.exec())
