@@ -23,7 +23,8 @@ jobs:
         shell: bash
         run: python -c "import os, updater; assert os.environ['GITHUB_REF_NAME'] == 'v' + updater.VERSION"
       - run: python filemap.py --selftest
-      - run: python -m pytest test_filemap.py test_updater.py test_versions.py
+      - run: python pond_widget.py --selftest
+      - run: python -m pytest test_filemap.py test_updater.py test_versions.py test_activity.py
       - run: python -m PyInstaller --onefile --windowed --name Athenaeum --icon app.ico filemap.py
       - name: Publish with checksum
         shell: bash

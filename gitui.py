@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
                                QPushButton, QSplitter, QVBoxLayout)
 
-import ai
+import activity, ai
 
 from panels import in_background
 
@@ -319,6 +319,7 @@ def show(win):
         for r in chosen:
             files.takeItem(files.row(r))
         undo_button.setEnabled(can_undo(top))
+        activity.note("commit", top)
         win.cheer("commit")
         win.statusBar().showMessage("Committed on this PC. Press Push to upload.")
 
@@ -330,6 +331,8 @@ def show(win):
         def done(result):
             failed = isinstance(result, Exception)
             win.statusBar().showMessage(f"Push failed: {result}" if failed else "Pushed.")
+            if not failed:
+                activity.note("push", top)
             win.cheer("fail" if failed else "push")
             try:
                 push_button.setEnabled(True)

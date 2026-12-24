@@ -21,6 +21,7 @@ The app is not code-signed, so Windows may show "Windows protected your PC". If 
 - Group hand-picked files into collections
 - Search, rename and move files
 - Keep notes with your projects
+- **Calendar** button: a desktop widget with your commits per day, sarcastic remarks, and a koi that leaps when you push. Right-click it to quit
 - Optional local AI through Ollama: suggest links, explain a file, draft commit messages
 
 ## Optional: local AI
@@ -66,3 +67,4 @@ Athenaeum stores its data in your user folder:
 | --- | --- |
 | `.filemap.db` | Projects, notes and settings |
 | `.filemap-index.db` | Search index (safe to delete) |
+| `.athenaeum-activity.db` | What you did and when, for the calendar |

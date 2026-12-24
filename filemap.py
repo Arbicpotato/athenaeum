@@ -4,7 +4,7 @@ Needs backend.py and panels.py beside this file.
 Data: ~/.filemap.db (projects, notes, settings) and ~/.filemap-index.db (search; safe to delete).
 Optional AI suggestions: install Ollama, then: ollama pull nomic-embed-text
 """
-import base64, copy, math, os, random, sys, tempfile
+import base64, copy, math, os, random, subprocess, sys, tempfile
 from pathlib import Path
 
 from shiboken6 import isValid
@@ -14,7 +14,7 @@ from PySide6.QtGui import (QRegion, QBrush, QPainterPathStroker, QColor, QDeskto
 from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
-import backend
+import activity, backend
 from explorer import Explorer
 import ai
 import devtools
@@ -656,6 +656,8 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         self.redos, self.redoing = [], None
         self.versions = DATA / ".athenaeum-history"
         self.database = DATA / ".filemap.db"
+        activity.PATH = DATA / ".athenaeum-activity.db"
+        self.syncing = False
         self.store = backend.Store(self.database, DATA / ".filemap.json")
         self.saved, self.prefs = self.store.projects, self.store.settings
         self.dark = self.prefs.get("dark", False)
@@ -682,6 +684,9 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         again = QPushButton("Refresh", toolTip="Show new and moved files (F5)")
         again.clicked.connect(self.refresh_now)
         bar.addWidget(again)
+        calendar_button = QPushButton("Calendar", toolTip="Put the Pond Calendar widget on your desktop")
+        calendar_button.clicked.connect(self.open_calendar)
+        bar.addWidget(calendar_button)
         QShortcut(QKeySequence("F5"), self, self.refresh_now)
         self.night = QPushButton("Dark theme", checkable=True, checked=self.dark)
         self.night.toggled.connect(self.set_theme)
@@ -1264,6 +1269,30 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         col.addWidget(restore)
         box.show()
 
+    def sync_activity(self):
+        """Keep Pond Calendar's data current, on a background thread."""
+        if self.syncing:
+            return
+        self.syncing = True
+        folders = [k for k in self.saved if not k.startswith(VIRTUAL)]
+
+        def done(result):
+            self.syncing = False
+            if isinstance(result, Exception):
+                self.statusBar().showMessage(f"Could not update the calendar: {result}")
+
+        in_background(self, lambda: activity.sync(folders, DATA), done)
+
+    def open_calendar(self):
+        """Run the widget as its own process, so it stays when Athenaeum is closed."""
+        frozen = getattr(sys, "frozen", False)
+        args = [sys.executable, "--pond"] if frozen else [sys.executable, str(HERE / "pond_widget.py")]
+        try:  # without the reset, a one-file .exe would borrow our temporary folder, which goes when we close
+            subprocess.Popen(args, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        except OSError as e:
+            return self.statusBar().showMessage(f"Could not open the calendar: {e}")
+        self.statusBar().showMessage("The calendar is on your desktop. Right-click it to quit.")
+
     def cheer(self, event):
         for view in (self.view, self.tree):
             view.shoal.react(event)
@@ -1770,6 +1799,8 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         self.key, self.boxes, self.stamp = key, {}, None
         self.root = self.root_of(key)
         self.data()
+        if not key.startswith(VIRTUAL):
+            activity.record("open", key)
         tabs = self.open_tabs
         i = next((i for i in range(tabs.count()) if tabs.tabData(i) == key), None)
         tabs.blockSignals(True)
@@ -2189,6 +2220,9 @@ def selftest():
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
+    elif "--pond" in sys.argv:
+        import pond_widget
+        sys.exit(pond_widget.main())
     else:
         if sys.platform == "win32":  # own taskbar icon, not Python's
             __import__("ctypes").windll.shell32.SetCurrentProcessExplicitAppUserModelID("athenaeum")
@@ -2198,4 +2232,6 @@ if __name__ == "__main__":
         win = Window()
         win.showMaximized()  # fills the screen and keeps minimise, maximise and close
         win.updates.start()
+        QTimer(win, interval=30_000, timeout=win.sync_activity).start()
+        win.sync_activity()
         sys.exit(app.exec())
