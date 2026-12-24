@@ -1,6 +1,7 @@
 """Pond Calendar: a desktop widget showing what Athenaeum saw you do each day.
 
-Opened by Athenaeum's Calendar button. Self-check: python pond_widget.py --selftest"""
+Athenaeum starts it, and so does Windows at sign-in, while the Widget switch is on. Athenaeum's Calendar tab
+shows the same calendar. Self-check: python pond_widget.py --selftest"""
 import calendar, ctypes, datetime as dt, math, os, random, sqlite3, subprocess, sys, time
 from collections import Counter
 from contextlib import closing
@@ -8,28 +9,82 @@ from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QPointF, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import (QApplication, QGridLayout, QHBoxLayout, QLabel,
-                               QMenu, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QGridLayout, QHBoxLayout,
+                               QMenu, QSizePolicy, QVBoxLayout, QWidget)
 
 import activity
+import pixel
+from updater import VERSION
 
-LINES = [["The fish thought you died.", "Zero. The water is bored.", "Did the keyboard bite you?"],
-         ["One lily pad. Calm down, hero.", "You did a thing. Singular.", "Back. Technically."],
-         ["A koi. Even it looks surprised.", "Suspiciously competent.", "Look who found the keyboard."],
-         ["Full blossom. Who wrote it for you?", "Okay, show-off.", "Who gave you the coffee?"]]
-
-
-LAST = ["Last seen poking {0}, {1}. It may never recover.",
-        "{0}, {1}. Your most recent victim.",
-        "You left {0} {1}. It noticed."]
-WORKED = [["You bothered {0}.", "{0} had to put up with you.", "Today’s casualty: {0}."],
-          ["{n} projects: {0}. Commitment issues?", "{0}. Finishing one was too easy?",
-           "You juggled {0}. Badly, probably."]]
-LOOKED = "You opened {0}, stared at it, and left. Beautiful work."
+# Short on purpose: each message has to fit two lines of pixel text.
+LINES = [["Fish thinks you died.", "The water is bored.", "Keyboard bite you?"],
+         ["Calm down, hero.", "Singular. Wow.", "Back. Technically."],
+         ["Koi looks surprised.", "Suspicious.", "Keyboard found!"],
+         ["Who wrote it for you?", "Okay, show-off.", "Whose coffee was that?"]]
+LAST = ["Last poked: {0}, {1}.", "Latest victim: {0}, {1}.", "You left {0} {1}."]
+LOOKED = "Stared at {0}. Left. Art."
 
 
 def names(projects):
-    return ", ".join(os.path.basename(p) or p for p in projects)
+    """The first project's name, cut short, and how many others there were."""
+    first = os.path.basename(projects[0]) or projects[0]
+    first = first if len(first) <= 14 else first[:12] + ".."
+    return first + (f" +{len(projects) - 1}" if len(projects) > 1 else "")
+
+
+def counted(number, word, plural):
+    return f"{number} {word if number == 1 else plural}"
+
+
+# ---- the Widget switch and starting with Windows
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "Athenaeum Pond"
+
+
+def settings():
+    return QSettings("Athenaeum", "PondCalendar")
+
+
+def enabled():
+    return settings().value("enabled", True, type=bool)
+
+
+def command():
+    """What starts the desktop widget: the .exe itself, or this script when run from source."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--pond"]
+    python = Path(sys.executable)
+    quiet = python.with_name("pythonw.exe")  # no console window at sign-in
+    return [str(quiet if quiet.exists() else python), str(Path(__file__).resolve())]
+
+
+def autostart(on):
+    """Add or remove the widget from the programs Windows starts when you sign in."""
+    if sys.platform != "win32":
+        return
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+        if on:
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, subprocess.list2cmdline(command()))
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def apply(on, dark=None):
+    """Remember the switch. On: start with Windows and show the widget now. Off: a running one quits by itself."""
+    store = settings()
+    store.setValue("enabled", on)
+    if dark is not None:
+        store.setValue("dark", dark)
+    store.setValue("version", VERSION)  # an older widget still running makes way for this one
+    store.sync()
+    autostart(on)
+    if on:  # without the reset, a one-file .exe would borrow our temporary folder, which goes when we close
+        subprocess.Popen(command(), env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
 
 
 def ago(when):
@@ -76,29 +131,64 @@ def radios():
     return wifi, bt
 
 
-class Day(QPushButton):
-    def __init__(self, number, count, pick):
-        super().__init__(str(number))
-        self.level = level(count)
-        self.setFixedSize(38, 34)
+PAD = 2  # size of one art pixel on the calendar's lily pads
+
+
+def lily(p, x, y, radius):
+    """A pixel lily pad with its notch, centred on (x, y)."""
+    for row in range(-radius, radius):
+        for col in range(-radius, radius):
+            dx, dy = col + .5, row + .5
+            far = math.hypot(dx, dy)
+            if far > radius or (dx > 0 and abs(dy) < dx * .36):
+                continue
+            color = "rim" if far > radius - 1.2 else "shine" if dx + dy < -radius * .5 else "leaf"
+            p.fillRect(x + col * PAD, y + row * PAD, PAD, PAD, pixel.shade(color))
+
+
+def blossom(p, x, y):
+    art = (".oo.oo.", "ooooooo", ".ooyoo.", "ooooooo", ".oo.oo.")
+    for row, line in enumerate(art):
+        for col, dot in enumerate(line):
+            if dot != ".":
+                p.fillRect(x + col * PAD, y + row * PAD, PAD, PAD, QColor("#f48fb8" if dot == "o" else "#ffe08a"))
+
+
+class Day(QAbstractButton):
+    """One date. Not a QPushButton, so no style sheet can shrink it and cut its lily pad off."""
+    def __init__(self, number, count, pick, stretch=False):
+        super().__init__()
+        self.number, self.level, self.beat = number, level(count), 0
+        if stretch:  # in the tab the cells share the whole page
+            self.setMinimumSize(40, 40)
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        else:
+            self.setFixedSize(40, 40)
         self.setCursor(Qt.PointingHandCursor)
         self.setAccessibleName(f"Day {number}, {count} saves and commits")
         self.clicked.connect(lambda: pick(number))
 
+    def bob(self, beat):
+        if self.level:
+            self.beat = beat
+            self.update()
+
     def paintEvent(self, _):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        if self.level:
-            r = 9 + self.level * 2.5
-            p.setBrush(QColor("#3f8f5e"))
-            p.drawPie(int(19 - r), int(17 - r), int(2 * r), int(2 * r), 20 * 16, 320 * 16)
-        if self.level == 3:
-            p.setBrush(QColor("#f48fb8"))
-            for dx, dy in ((0, -5), (5, -1), (3, 5), (-3, 5), (-5, -1)):
-                p.drawEllipse(QPointF(30 + dx * .8, 8 + dy * .8), 3.5, 3.5)
-        p.setPen(QColor("#eefaf8" if self.isEnabled() else "#55757c"))
-        p.drawText(self.rect(), Qt.AlignCenter, self.text())
+        zoom = max(2, min(self.width(), self.height()) // 20) / 2  # half steps keep the art pixels square
+        p.translate((self.width() - int(40 * zoom)) // 2, (self.height() - int(40 * zoom)) // 2)
+        p.scale(zoom, zoom)
+        if self.level:  # drifts one art pixel each way; every day at its own point in the wave
+            wave = self.beat * .35 + self.number * 1.7
+            dx, dy = round(math.sin(wave * .6)) * PAD, round(math.sin(wave)) * PAD
+            lily(p, 20 + dx, 20 + dy, 5 + self.level)
+            if self.level == 3:
+                blossom(p, 24 + dx, 2 + dy)
+        color = "text" if self.isEnabled() else "dim"
+        pixel.draw(p, str(self.number), (40 - pixel.width(str(self.number))) // 2, 13, color)
+        if self.hasFocus():
+            p.setPen(pixel.shade("accent"))
+            p.drawRect(0, 0, 39, 39)
 
 
 class Splash(QWidget):
@@ -171,51 +261,78 @@ class Splash(QWidget):
 
 
 class Pond(QWidget):
-    def __init__(self):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedWidth(340)
-        self.settings = QSettings("Athenaeum", "PondCalendar")
-        self.events, self.seen, self.splash = [], 0, Splash()
+    def __init__(self, parent=None):
+        """With a parent it is the Calendar tab inside Athenaeum, otherwise the widget on the desktop."""
+        if parent is None:
+            super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint | Qt.Tool)
+            self.setAttribute(Qt.WA_TranslucentBackground)
+        else:
+            super().__init__(parent)
+        self.inside = parent is not None
+        if not self.inside:
+            self.setFixedWidth(340)
+        text = self.text_scale = 3 if self.inside else 2
+        self.settings = settings()
+        if not self.inside:
+            pixel.use(self.settings.value("dark", False, type=bool))
+        self.events, self.seen, self.splash = [], 0, None if self.inside else Splash()
         today = dt.date.today()
-        self.year, self.month, self.day, self.chart = today.year, today.month, today.day, False
+        self.year, self.month, self.day, self.chart, self.beat = today.year, today.month, today.day, False, 0
         self.petals = [[random.random(), random.random(), random.uniform(.002, .006)] for _ in range(8)]
-        self.setStyleSheet("QLabel{color:#eefaf8} QPushButton{border:0;background:transparent;color:#8ff0e4;"
-                           "font-size:15px;min-height:28px} QPushButton:focus{border:1px solid #8ff0e4}")
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 14, 20, 16)
-        self.year_label, self.month_button, self.message = QLabel(), QPushButton(), QLabel()
-        self.last = QLabel(wordWrap=True)
-        self.last.setStyleSheet("color:#8ff0e4;font-size:13px")
+        self.year_label = pixel.Label(scale=text, align=Qt.AlignCenter)
+        self.month_button = pixel.Button("", "Switch between days and weekly totals", text)
         for middle, step in ((self.year_label, 12), (self.month_button, 1)):
             row = QHBoxLayout()
-            for text, delta in (("‹", -step), ("›", step)):
-                arrow = QPushButton(text)
-                arrow.setAccessibleName(("Previous " if delta < 0 else "Next ") + ("year" if step == 12 else "month"))
+            for symbol, delta in (("<", -step), (">", step)):
+                name = ("Previous " if delta < 0 else "Next ") + ("year" if step == 12 else "month")
+                arrow = pixel.Button(symbol, name, self.text_scale)
                 arrow.clicked.connect(lambda _=False, d=delta: self.shift(d))
                 row.addWidget(arrow)
-            row.insertWidget(1, middle, 1, Qt.AlignCenter)
+            row.insertWidget(1, middle, 1)
             root.addLayout(row)
         self.month_button.clicked.connect(self.flip)
         self.grid = QGridLayout()
-        self.grid.setSpacing(3)
-        root.addLayout(self.grid)
-        self.message.setWordWrap(True)
-        self.message.setMinimumHeight(44)
-        self.message.setStyleSheet("color:#ffc2d9;font-size:15px")
-        root.addWidget(self.message)
-        root.addWidget(self.last)
-        self.status = QLabel()
-        root.addWidget(self.status)
-        for ms, job in ((60, self.fall), (1000, self.clock), (30000, self.devices), (1000, self.poll)):
+        self.grid.setSpacing(2)
+        root.addLayout(self.grid, 1 if self.inside else 0)
+        self.message = pixel.Label(color="pink", scale=text)
+        self.last = pixel.Label(color="accent", scale=text)
+        self.status = QHBoxLayout() if self.inside else QVBoxLayout()  # one row when there is room
+        self.time, self.date, self.device = pixel.Label(scale=text + 2), pixel.Label(scale=text), pixel.Label(scale=text, align=Qt.AlignCenter if self.inside else Qt.AlignLeft)
+        for label in (self.message, self.last):
+            root.addWidget(label)
+        for label in (self.time, self.date, self.device):
+            self.status.addWidget(label)
+        root.addLayout(self.status)
+        for ms, job in ((60, self.fall), (250, self.sway), (1000, self.clock), (30000, self.devices), (1000, self.poll)):
             timer = QTimer(self)
             timer.timeout.connect(job)
             timer.start(ms)
+        if not self.inside:
+            timer = QTimer(self)
+            timer.timeout.connect(self.obey)
+            timer.start(1000)
         self.devices()
         self.poll(animate=False)
         self.render()
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.move(self.settings.value("pos", QPointF(screen.right() - 360, screen.top() + 20)).toPoint())
+        self.adjustSize()
+        if not self.inside:
+            screen = QApplication.primaryScreen().availableGeometry()
+            self.move(self.settings.value("pos", QPointF(screen.right() - 360, screen.top() + 20)).toPoint())
+
+    def obey(self):
+        """Quit when the switch is turned off, or a newer Athenaeum wants its own widget here."""
+        self.settings.sync()
+        pixel.use(self.settings.value("dark", False, type=bool))  # follow Athenaeum's theme
+        self.update()
+        if not self.settings.value("enabled", True, type=bool) or self.settings.value("version", VERSION) != VERSION:
+            QApplication.quit()
+
+    def sway(self):
+        self.beat += 1
+        for day in self.findChildren(Day):
+            day.bob(self.beat)
 
     def poll(self, animate=True):
         new = events(self.seen)
@@ -227,12 +344,15 @@ class Pond(QWidget):
         fresh = [kind for _, when, kind, _ in new if kind in ("commit", "push") and time.time() - when < 3600]
         if animate:
             self.render()
-            if fresh:
+            if fresh and self.splash:
                 self.splash.play("push" if "push" in fresh else "commit", self.frameGeometry())
 
     def render(self):
         while self.grid.count():
-            self.grid.takeAt(0).widget().deleteLater()
+            old = self.grid.takeAt(0).widget()
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
         self.year_label.setText(str(self.year))
         self.month_button.setText(calendar.month_name[self.month])
         days = calendar.monthrange(self.year, self.month)[1]
@@ -242,23 +362,31 @@ class Pond(QWidget):
             _, when, _, project = max(self.events, key=lambda e: e[1])
             self.last.setText(LAST[dt.date.today().toordinal() % 3].format(names([project]), ago(when)))
         counts = [self.counts[f"{self.year}-{self.month:02}-{d:02}"] for d in range(1, days + 1)]
+        if self.inside:
+            last = 1 + (dt.date(self.year, self.month, 1).weekday() + days - 1) // 7
+            for row in range(7):
+                self.grid.setRowStretch(row, int(row == 0 if self.chart else 0 < row <= last))
+            for col in range(7):
+                self.grid.setColumnStretch(col, int(col < (len(range(0, days, 7)) if self.chart else 7)))
         if self.chart:
             weeks = [sum(counts[i:i + 7]) for i in range(0, days, 7)]
             top = max(weeks + [1])
             for i, total in enumerate(weeks):
-                bar = QLabel()
-                bar.setFixedSize(34, 4 + total * 120 // top)
-                bar.setStyleSheet("background:#5cc4bd;border-radius:6px")
-                self.grid.addWidget(bar, 0, i, Qt.AlignBottom)
-                self.grid.addWidget(QLabel(str(total)), 1, i, Qt.AlignCenter)
-            self.message.setText(f"{sum(counts)} saves and commits on {sum(map(bool, counts))} days. "
-                                 + ("Impressive. Nothing." if not sum(counts) else "Don’t get smug."))
+                bar = QWidget()
+                bar.setAttribute(Qt.WA_StyledBackground)
+                bar.setFixedSize(34 * (self.text_scale - 1), 4 + total * (300 if self.inside else 120) // top)
+                bar.setStyleSheet("background:#5cc4bd")
+                self.grid.addWidget(bar, 0, i, Qt.AlignBottom | Qt.AlignHCenter)
+                self.grid.addWidget(pixel.Label(str(total), scale=self.text_scale, align=Qt.AlignCenter), 1, i)
+            self.message.setText(f"{counted(sum(counts), 'save', 'saves')} on "
+                                 f"{counted(sum(map(bool, counts)), 'day', 'days')}. "
+                                 + ("Nothing. Wow." if not sum(counts) else "Don't get smug."))
             return
         for col, name in enumerate(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]):
-            self.grid.addWidget(QLabel(name), 0, col, Qt.AlignCenter)
+            self.grid.addWidget(pixel.Label(name, color="accent", scale=self.text_scale, align=Qt.AlignCenter), 0, col)
         first, today = dt.date(self.year, self.month, 1).weekday(), dt.date.today()
         for number, count in enumerate(counts, 1):
-            button = Day(number, count, self.pick)
+            button = Day(number, count, self.pick, self.inside)
             button.setEnabled(dt.date(self.year, self.month, number) <= today)
             self.grid.addWidget(button, 1 + (first + number - 1) // 7, (first + number - 1) % 7)
         self.day = min(self.day, days)
@@ -268,12 +396,12 @@ class Pond(QWidget):
         self.day = number
         date = dt.date(self.year, self.month, number)
         if not self.events:
-            text = "Open a project in Athenaeum. I can’t judge nothing."
+            text = "Open a project. I can't judge nothing."
         elif date > dt.date.today():
-            text = "The future. Don’t ruin it yet."
+            text = "The future. Don't ruin it."
         else:
             text = self.story(date)
-        self.message.setText(f"{date:%a} {number}: {text}")
+        self.message.setText(text)
 
     def story(self, date):
         day = [e for e in self.events if dt.date.fromtimestamp(e[1]) == date]
@@ -283,8 +411,8 @@ class Pond(QWidget):
             opened = list(dict.fromkeys(e[3] for e in day))
             return LOOKED.format(names(opened)) if opened else LINES[0][turn]
         count, pushes = self.counts[date.isoformat()], sum(e[2] == "push" for e in day)
-        line = WORKED[len(worked) > 1][turn].format(names(worked), n=len(worked))
-        return f"{line} {count} saves and commits, {pushes} push{"es" * (pushes != 1)}. {LINES[level(max(count, 1))][turn]}"
+        done = counted(count, "save", "saves") + (f", {counted(pushes, 'push', 'pushes')}" if pushes else "")
+        return f"{names(worked)}: {done}. {LINES[level(max(count, 1))][turn]}"
 
     def shift(self, months):
         year, month = divmod(self.year * 12 + self.month - 1 + months, 12)
@@ -295,7 +423,7 @@ class Pond(QWidget):
     def flip(self):
         self.chart = not self.chart
         self.render()
-        self.adjustSize()
+        QTimer.singleShot(0, self, self.adjustSize)
 
     def devices(self):
         self.radio = radios()
@@ -303,8 +431,9 @@ class Pond(QWidget):
 
     def clock(self):
         now = dt.datetime.now()
-        self.status.setText(f"<span style='font-size:24px'>{now:%H:%M}</span>  {now:%a %d %b}<br>"
-                            f"Wi-Fi {self.radio[0]}  ·  Bluetooth {self.radio[1]}  ·  Battery {battery()}")
+        self.time.setText(f"{now:%H:%M}")
+        self.date.setText(f"{now:%a %d %b}")
+        self.device.setText(f"Wi-Fi {self.radio[0]}  BT {self.radio[1]}  {battery()}")
 
     def fall(self):
         for petal in self.petals:
@@ -313,27 +442,36 @@ class Pond(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QColor("#3d7a80"))
-        p.setBrush(QColor(13, 42, 54, 225))
-        p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 26, 26)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(244, 143, 184, 90))
+        w, h, step = self.width(), self.height(), 4  # corners are cut in steps, like the rest of the art
+        for color, inset in ((pixel.theme["edge"], 0), (pixel.theme["panel"], 2)):
+            if inset and not self.inside:  # see-through on the desktop
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+            for i, cut in enumerate((4, 2, 1, 1)):
+                for y in (i * step + inset, h - (i + 1) * step - inset):
+                    p.fillRect(cut * step + inset, y, w - 2 * (cut * step + inset), step, QColor(color))
+            p.fillRect(inset, 4 * step, w - 2 * inset, h - 8 * step, QColor(color))
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         for x, y, _speed in self.petals:
-            p.drawEllipse(QPointF(x * self.width(), y * self.height()), 4, 2.5)
+            left, top = int(x * w) // step * step, int(y * h) // step * step
+            p.fillRect(left, top, 2 * step, step, QColor(244, 143, 184, 110))
+            p.fillRect(left + step, top + step, step, step, QColor(244, 143, 184, 80))
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and not self.inside:
             self.windowHandle().startSystemMove()
 
     def moveEvent(self, _):
-        self.settings.setValue("pos", QPointF(self.pos()))
+        if not self.inside:
+            self.settings.setValue("pos", QPointF(self.pos()))
 
     def contextMenuEvent(self, event):
+        if self.inside:
+            return
         menu = QMenu(self)
-        refresh, close = menu.addAction("Refresh"), menu.addAction("Quit")
+        refresh, close = menu.addAction("Refresh"), menu.addAction("Turn off widget")
         choice = menu.exec(event.globalPos())
         if choice == close:
+            apply(False)
             QApplication.quit()
         elif choice == refresh:
             self.events, self.seen = [], 0
@@ -354,6 +492,7 @@ def selftest():
         today = dt.date.today()
         assert widget.counts[today.isoformat()] == 1
         assert "athenaeum" in widget.story(today) and "athenaeum" in widget.last.text()
+        assert widget.story(today).startswith("athenaeum: 1 save, 1 push.")
         assert widget.splash.kind == "push" and widget.splash.isVisible()
     widget.shift(-12)
     widget.flip()
@@ -365,7 +504,9 @@ def main():
     app = QApplication(sys.argv)
     lock = QLockFile(str(Path.home() / ".athenaeum-pond.lock"))
     lock.setStaleLockTime(0)  # it runs for days: only a dead process makes the lock stale
-    if not lock.tryLock(0):
+    if not enabled():
+        return 0
+    if not lock.tryLock(3000):  # an older version takes a second to make way
         return 0  # already on the desktop
     widget = Pond()
     widget.show()

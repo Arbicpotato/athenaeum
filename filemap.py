@@ -15,6 +15,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtWidgets import QFileSystemModel
 
 import activity, backend
+import pixel, pond_widget
 from explorer import Explorer
 import ai
 import devtools
@@ -670,8 +671,10 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         icon.setPixmap(mark.scaled(34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         bar.addWidget(icon)
         self.nav = SlideTabs()
-        for name in ("Project Map", "Projects", "Side-by-Side", "Bulk Rename", "Tasks"):
+        for name in ("Project Map", "Projects", "Side-by-Side", "Bulk Rename", "Tasks", "Calendar"):
             self.nav.addTab(name)
+        self.nav.setStyleSheet("QTabBar::tab { padding:7px 10px; }")  # six tabs have to fit a laptop screen
+        self.nav.setUsesScrollButtons(False)
         nav_action = bar.addWidget(self.nav)
         self.search = QLineEdit(placeholderText="Search files (Ctrl+P)")
         self.search.textChanged.connect(self.filter)
@@ -684,9 +687,9 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         again = QPushButton("Refresh", toolTip="Show new and moved files (F5)")
         again.clicked.connect(self.refresh_now)
         bar.addWidget(again)
-        calendar_button = QPushButton("Calendar", toolTip="Put the Pond Calendar widget on your desktop")
+        calendar_button = QPushButton("Calendar", toolTip="Open the Calendar tab")
         calendar_button.clicked.connect(self.open_calendar)
-        bar.addWidget(calendar_button)
+        self.calendar_action = bar.addWidget(calendar_button)  # project mode has the tab instead
         QShortcut(QKeySequence("F5"), self, self.refresh_now)
         self.night = QPushButton("Dark theme", checkable=True, checked=self.dark)
         self.night.toggled.connect(self.set_theme)
@@ -694,6 +697,10 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         self.mode = QPushButton("Project mode", checkable=True)
         self.mode.toggled.connect(self.set_mode)
         bar.addWidget(self.mode)
+        self.widget_switch = pixel.Switch("Widget", pond_widget.enabled())
+        self.widget_switch.setToolTip("Desktop calendar widget. While on, it also starts with Windows.")
+        self.widget_switch.clicked.connect(self.set_widget)
+        bar.addWidget(self.widget_switch)
 
         self.list = QListWidget()
         self.list.itemClicked.connect(lambda i: self.focus(i.data(Qt.UserRole)))
@@ -786,6 +793,9 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
             col.addWidget(self.board[name])
             row.addLayout(col)
         self.tabs.addTab(page, "Tasks")
+        self.calendar_page = QScrollArea(widgetResizable=True, frameShape=QScrollArea.NoFrame)
+        self.calendar_page.setStyleSheet("QScrollArea{background:transparent}")
+        self.tabs.addTab(self.calendar_page, "Calendar")
         self.tabs.tabBar().hide()
         self.nav.currentChanged.connect(self.show_tab)
 
@@ -884,7 +894,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
                          ("Ctrl+K", self.command_menu), ("F11", self.full_screen), ("Alt+Left", self.back),
                          ("Alt+Right", self.forward), ("Alt+Up", lambda: self.go(self.folder.parent)),
                          ("Ctrl+Tab", lambda: self.nav.setCurrentIndex((self.nav.currentIndex() + 1) % self.nav.count())),
-                         *((f"Ctrl+{n + 1}", lambda n=n: self.go_tab(n)) for n in range(5))):
+                         *((f"Ctrl+{n + 1}", lambda n=n: self.go_tab(n)) for n in range(6))):
             QShortcut(QKeySequence(keys), self, fn)
         self.apply_theme()
         self.set_mode(False)
@@ -1271,6 +1281,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
 
     def sync_activity(self):
         """Keep Pond Calendar's data current, on a background thread."""
+        self.widget_switch.setChecked(pond_widget.enabled())  # it can be turned off from the widget itself
         if self.syncing:
             return
         self.syncing = True
@@ -1284,14 +1295,25 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         in_background(self, lambda: activity.sync(folders, DATA), done)
 
     def open_calendar(self):
-        """Run the widget as its own process, so it stays when Athenaeum is closed."""
-        frozen = getattr(sys, "frozen", False)
-        args = [sys.executable, "--pond"] if frozen else [sys.executable, str(HERE / "pond_widget.py")]
-        try:  # without the reset, a one-file .exe would borrow our temporary folder, which goes when we close
-            subprocess.Popen(args, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        """Go to the Calendar tab. The tabs live in project mode, so switch to it first."""
+        self.mode.setChecked(True)
+        self.nav.setCurrentIndex(self.tabs.indexOf(self.calendar_page))
+
+    def fill_calendar(self):
+        """Build the calendar the first time its tab is opened."""
+        if not self.calendar_page.widget():
+            holder = QWidget()
+            QVBoxLayout(holder).addWidget(pond_widget.Pond(holder))
+            self.calendar_page.setWidget(holder)
+            holder.setAutoFillBackground(False)
+
+    def set_widget(self, on):
+        """Turn the desktop widget, and its start with Windows, on or off."""
+        try:
+            pond_widget.apply(on, self.dark)
         except OSError as e:
-            return self.statusBar().showMessage(f"Could not open the calendar: {e}")
-        self.statusBar().showMessage("The calendar is on your desktop. Right-click it to quit.")
+            return self.statusBar().showMessage(f"Could not change the widget: {e}")
+        self.statusBar().showMessage("The widget is on and starts with Windows." if on else "The widget is off.")
 
     def cheer(self, event):
         for view in (self.view, self.tree):
@@ -1748,6 +1770,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
             QPainter(self).drawPixmap((self.width() - s.width()) // 2, (self.height() - s.height()) // 2, s)
 
     def apply_theme(self):
+        pixel.use(self.dark)
         self.colors, sheet = theme(self.dark)
         self.setStyleSheet(sheet)
         self.view.color = QColor(self.colors["bg"])
@@ -2057,6 +2080,8 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
         self.ghost = Slide(self, area, old, self.grab(area), shift)
 
     def show_tab(self, i):
+        if self.tabs.widget(i) is self.calendar_page:
+            self.fill_calendar()
         if i != self.tabs.currentIndex():
             area = QRect(self.tabs.mapTo(self, QPoint()), self.tabs.size())
             self.transition(lambda: self.tabs.setCurrentIndex(i), area, 40 if i > self.tabs.currentIndex() else -40)
@@ -2066,6 +2091,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
             self.stack.setCurrentIndex(int(on))
             for action in self.project_only:
                 action.setVisible(on)
+            self.calendar_action.setVisible(not on)
             if on:
                 self.refresh()
         self.transition(change, shift=60 if on else -60)
@@ -2075,6 +2101,7 @@ class Window(Extras, FileOps, Explorer, QMainWindow):
     def set_theme(self, on):
         def change():
             self.dark = on
+            pond_widget.settings().setValue("dark", on)  # the desktop widget follows
             self.apply_theme()
             self.save()
             self.refresh(force=True)
@@ -2232,6 +2259,7 @@ if __name__ == "__main__":
         win = Window()
         win.showMaximized()  # fills the screen and keeps minimise, maximise and close
         win.updates.start()
+        win.set_widget(pond_widget.enabled())  # the widget runs whenever it is switched on
         QTimer(win, interval=30_000, timeout=win.sync_activity).start()
         win.sync_activity()
         sys.exit(app.exec())
