@@ -21,14 +21,29 @@ def number(tag):
     return tuple(int(part) for part in tag.lstrip("vV").split("."))
 
 
+def running(digest):
+    """True when the .exe running now is the very file with this GitHub checksum."""
+    if not (getattr(sys, "frozen", False) and digest):
+        return False
+    try:
+        with open(sys.executable, "rb") as file:
+            return "sha256:" + hashlib.sha256(file.read()).hexdigest() == digest
+    except OSError:
+        return False
+
+
 def latest():
     """The newest release if it is newer than this app and carries an .exe, else None."""
+    global VERSION
     with urllib.request.urlopen(urllib.request.Request(LATEST, headers=HEADERS), timeout=15) as reply:
         data = json.load(reply)
     if number(data["tag_name"]) <= number(VERSION):
         return None
     for asset in data["assets"]:
         if asset["name"] == "Athenaeum.exe":
+            if running(asset.get("digest")):  # already this release, but built with an old number
+                VERSION = data["tag_name"].lstrip("vV")
+                return None
             return {"tag": data["tag_name"], "notes": data.get("body") or "", "url": asset["browser_download_url"],
                     "size": asset["size"], "digest": asset.get("digest") or ""}
     return None  # still uploading

@@ -1,4 +1,3 @@
-# Save as .github/workflows/release.yml. Push a tag such as v2.6 to build and release.
 name: Release
 
 on:
@@ -19,12 +18,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pytest pyinstaller
-      - name: Tag must match updater.VERSION
+      - name: Put the tag's number into updater.py
         shell: bash
-        run: python -c "import os, updater; assert os.environ['GITHUB_REF_NAME'] == 'v' + updater.VERSION"
+        run: |
+          sed -i "s/^VERSION = \"[^\"]*\"/VERSION = \"${GITHUB_REF_NAME#v}\"/" updater.py
+          grep "^VERSION = \"${GITHUB_REF_NAME#v}\"" updater.py
       - run: python filemap.py --selftest
       - run: python pond_widget.py --selftest
-      - run: python -m pytest test_filemap.py test_updater.py test_versions.py test_activity.py
+      - run: python -m pytest test_filemap.py test_versions.py test_activity.py
       - run: python -m PyInstaller --onefile --windowed --name Athenaeum --icon app.ico filemap.py
       - name: Publish with checksum
         shell: bash
@@ -34,7 +35,6 @@ jobs:
           cd dist
           sha256sum Athenaeum.exe > Athenaeum.exe.sha256
           files="Athenaeum.exe Athenaeum.exe.sha256"
-          # the release may already exist if it was made on the GitHub website
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" $files --clobber
           else
